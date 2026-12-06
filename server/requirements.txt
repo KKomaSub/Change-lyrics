@@ -1,0 +1,8 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+numpy<2
+soundfile>=0.12
+faster-whisper>=1.1,<2
+demucs==4.0.1
+torch<2.9
+torchaudio<2.9
