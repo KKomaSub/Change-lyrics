@@ -2,7 +2,7 @@
 
 안드로이드 앱 버전 0.1과 호환되는 음원 분석 및 가사 편집 서버입니다. 앱에 한국어 가사를 입력하면 서버가 ACE-Step 1.5로 보컬을 생성합니다. 수정한 구간에 생성된 보컬을 합치고, 수정하지 않은 구간은 원본 신호에서 가져옵니다. 원곡을 업로드하면 Demucs로 보컬을 분리합니다. 보컬과 반주가 따로 있다면 분리를 건너뜁니다. 가사를 비워 제출한 구간은 보컬을 줄입니다.
 
-[Cloudflare 접속 상태](https://lyric-edit.ijunu3343.workers.dev/healthz)에서 `origin_configured`가 `false`이면, HTTPS 주소는 열려 있고 음원 처리 PC 연결은 대기 중입니다.
+[Cloudflare 접속 상태](https://lyric-edit.ijunu3343.workers.dev/healthz)에서 `origin_connected`와 `singing_editor_installed`가 모두 `true`이면 앱을 연결할 수 있습니다.
 
 ## PC에서 무료로 실행
 
@@ -24,7 +24,8 @@ bash start-cpu.sh
 ### 휴대전화에서 접속
 
 - 같은 신뢰 가능한 Wi-Fi에서 테스트하려면 `LYRIC_LISTEN_HOST=0.0.0.0 bash start-cpu.sh`로 실행하고 앱에 `http://PC의내부IP:8765`와 액세스 키를 입력합니다. 이 방식의 HTTP 요청은 암호화되지 않습니다.
-- Cloudflare HTTPS 주소를 사용하려면 실행 PC의 `127.0.0.1:8765`를 Cloudflare Tunnel로 연결합니다. Worker의 비밀 변수 `ORIGIN_URL`에 HTTPS 원본 주소를, `LYRIC_KEY`에 실행 PC와 같은 키를 설정합니다. 앱에는 `https://lyric-edit.ijunu3343.workers.dev`와 액세스 키를 입력합니다. Worker가 보컬을 합성하는 동안에도 PC는 켜져 있어야 합니다.
+- [Cloudflare Tunnel 목록](https://dash.cloudflare.com/?to=/:account/tunnels)에서 `lyric-edit-pc`의 터널 토큰(`eyJ…`)을 복사합니다. 서버를 실행한 Ubuntu 창을 열어두고 같은 Ubuntu의 새 터미널에서 `bash connect-cloudflare.sh`를 실행합니다. 프롬프트가 나오면 터널 토큰을 붙여넣습니다.
+- 앱의 **서버 주소**에 `https://lyric-edit.ijunu3343.workers.dev`를 입력합니다. **서버 액세스 키**에는 `cat ~/Change-lyrics/.runtime/access-key`로 확인한 PC의 키를 입력합니다. 서버와 터널을 실행하는 두 창을 열어두면 휴대전화에서 계속 연결할 수 있습니다.
 
 ## 처리 범위
 
@@ -37,9 +38,10 @@ bash start-cpu.sh
 
 | 경로 | 기능 |
 | --- | --- |
-| `worker/index.mjs` | Cloudflare HTTPS 주소, 액세스 키 검사, 스트리밍 업로드 및 WAV 전달 |
+| `worker/index.mjs` | Cloudflare HTTPS 주소, 인증 헤더 및 스트리밍 음원 전달 |
 | `server/main.py` | 앱 호환 작업 API, 백그라운드 분석, 보컬 교체 |
 | `server/synthesis.py` | CPU에서 한국어 보컬 합성 호출 |
 | `start-cpu.sh` | 모델 검증, 런타임 설치, 서버 시작 |
+| `connect-cloudflare.sh` | 실행 중인 서버를 Cloudflare Tunnel에 연결 |
 
 [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) · [acestep.cpp](https://github.com/ai-joe-git/acestep.cpp) · [양자화 모델](https://huggingface.co/Serveurperso/ACE-Step-1.5-GGUF)
