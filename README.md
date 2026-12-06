@@ -8,9 +8,11 @@
 
 GPU나 유료 API 키 없이 CPU로 실행합니다. 첫 실행에는 모델 약 2.6 GB, 인식·분리 모델과 Python 패키지의 추가 다운로드가 필요합니다. 곡 길이와 PC에 따라 처리 시간이 달라집니다. 짧은 음원과 한 줄 편집으로 먼저 확인할 수 있습니다.
 
-Ubuntu 또는 Debian 계열 Linux에서 다음을 실행합니다. Windows에서는 Linux 환경을 제공하는 WSL2에서도 동일한 명령을 사용할 수 있습니다.
+Ubuntu 또는 Debian 계열 Linux에서 다음을 실행합니다. Windows에서 WSL2를 사용할 때는 Ubuntu 창을 열어 Linux 홈 폴더에서 실행합니다. Python 3.13 이상이 기본인 경우 시작 스크립트가 서버 전용 Python 3.12를 프로젝트 안에 설치합니다.
 
 ```bash
+cd ~
+sudo apt-get update
 sudo apt-get install git curl ffmpeg g++ python3-venv
 git clone https://github.com/KKomaSub/Change-lyrics.git
 cd Change-lyrics

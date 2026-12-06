@@ -14,12 +14,38 @@ for binary in git curl ffmpeg g++ python3 sha256sum; do
     fi
 done
 
+compatible_python() {
+    "$1" -c 'import sys; raise SystemExit(not ((3, 10) <= sys.version_info[:2] <= (3, 12)))'
+}
+
 mkdir -p "$runtime/models"
-if [[ ! -f "$runtime/.dependencies-ready" ]]; then
-    python3 -m venv "$runtime/venv"
-    "$runtime/venv/bin/pip" install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 torchaudio==2.7.1
-    "$runtime/venv/bin/pip" install -r server/requirements.txt cmake ninja
-    touch "$runtime/.dependencies-ready"
+venv="$runtime/venv"
+if [[ -x "$venv/bin/python" ]] && ! compatible_python "$venv/bin/python"; then
+    venv="$runtime/venv-py312"
+fi
+
+if [[ ! -x "$venv/bin/python" ]]; then
+    if compatible_python python3; then
+        python3 -m venv "$venv"
+    else
+        echo "Lyric Edit에 필요한 Python 3.12를 준비합니다."
+        bootstrap="$runtime/python-bootstrap"
+        if [[ ! -x "$bootstrap/bin/uv" ]]; then
+            python3 -m venv "$bootstrap"
+            "$bootstrap/bin/python" -m pip install "uv>=0.11,<1"
+        fi
+        UV_PYTHON_INSTALL_DIR="$runtime/python" "$bootstrap/bin/uv" venv \
+            --managed-python --python 3.12 --seed "$venv"
+    fi
+fi
+
+if [[ ! -f "$venv/.dependencies-ready" ]]; then
+    if ! "$venv/bin/python" -m pip --version >/dev/null 2>&1; then
+        "$venv/bin/python" -m ensurepip --upgrade
+    fi
+    "$venv/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 torchaudio==2.7.1
+    "$venv/bin/python" -m pip install -r server/requirements.txt cmake ninja
+    touch "$venv/.dependencies-ready"
 fi
 if [[ ! -d "$cpp/.git" ]]; then
     git init "$cpp"
@@ -29,9 +55,9 @@ if [[ ! -x "$cpp/build/ace-synth" ]]; then
     git -C "$cpp" fetch --depth 1 origin "$cpp_commit"
     git -C "$cpp" checkout --detach FETCH_HEAD
     git -C "$cpp" submodule update --init --depth 1
-    "$runtime/venv/bin/cmake" -S "$cpp" -B "$cpp/build" -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release "-DCMAKE_MAKE_PROGRAM=$runtime/venv/bin/ninja"
-    "$runtime/venv/bin/cmake" --build "$cpp/build" --target ace-synth --parallel 2
+    "$venv/bin/cmake" -S "$cpp" -B "$cpp/build" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release "-DCMAKE_MAKE_PROGRAM=$venv/bin/ninja"
+    "$venv/bin/cmake" --build "$cpp/build" --target ace-synth --parallel 2
 fi
 
 while read -r checksum name; do
@@ -47,7 +73,7 @@ done < models/SHA256SUMS
 
 if [[ -z "${LYRIC_KEY:-}" ]]; then
     if [[ ! -s "$runtime/access-key" ]]; then
-        (umask 077; "$runtime/venv/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$runtime/access-key")
+        (umask 077; "$venv/bin/python" -c 'import secrets; print(secrets.token_urlsafe(32))' > "$runtime/access-key")
     fi
     export LYRIC_KEY
     LYRIC_KEY="$(cat "$runtime/access-key")"
@@ -60,5 +86,5 @@ export LYRIC_DATA="${LYRIC_DATA:-$runtime/jobs}"
 export HF_HOME="${HF_HOME:-$runtime/huggingface}"
 export TORCH_HOME="${TORCH_HOME:-$runtime/torch}"
 cd server
-exec "$runtime/venv/bin/python" -m uvicorn main:app \
+exec "$venv/bin/python" -m uvicorn main:app \
     --host "${LYRIC_LISTEN_HOST:-127.0.0.1}" --port "${LYRIC_PORT:-8765}" --workers 1
