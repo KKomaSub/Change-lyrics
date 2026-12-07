@@ -5,6 +5,8 @@ root="$PWD"
 runtime="$root/.runtime"
 cpp="$runtime/acestep"
 cpp_commit=5884412eef20b40296ab3fd8f20de70b083be00c
+cpp_patch="$root/patches/ace-reuse-identical-input.patch"
+cpp_stamp="$cpp/build/.lyric-edit-patch"
 model_revision=666ac70204440867d8c01ba4b119cc79c95b370a
 
 for binary in git curl ffmpeg g++ python3 sha256sum; do
@@ -51,13 +53,23 @@ if [[ ! -d "$cpp/.git" ]]; then
     git init "$cpp"
     git -C "$cpp" remote add origin https://github.com/ai-joe-git/acestep.cpp.git
 fi
-if [[ ! -x "$cpp/build/ace-synth" ]]; then
-    git -C "$cpp" fetch --depth 1 origin "$cpp_commit"
-    git -C "$cpp" checkout --detach FETCH_HEAD
+patch_id="$(sha256sum < "$cpp_patch")"
+if [[ ! -x "$cpp/build/ace-synth" || ! -f "$cpp_stamp" || "$(cat "$cpp_stamp")" != "$patch_id" ]]; then
+    if [[ "$(git -C "$cpp" rev-parse --verify HEAD 2>/dev/null)" != "$cpp_commit" ]]; then
+        git -C "$cpp" fetch --depth 1 origin "$cpp_commit"
+        git -C "$cpp" checkout --detach "$cpp_commit"
+    fi
     git -C "$cpp" submodule update --init --depth 1
+    if git -C "$cpp" apply --check "$cpp_patch" 2>/dev/null; then
+        git -C "$cpp" apply "$cpp_patch"
+    elif ! git -C "$cpp" apply --reverse --check "$cpp_patch"; then
+        echo "합성기에 Lyric Edit 속도 패치를 적용하지 못했습니다." >&2
+        exit 1
+    fi
     "$venv/bin/cmake" -S "$cpp" -B "$cpp/build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release "-DCMAKE_MAKE_PROGRAM=$venv/bin/ninja"
     "$venv/bin/cmake" --build "$cpp/build" --target ace-synth --parallel 2
+    printf '%s\n' "$patch_id" > "$cpp_stamp"
 fi
 
 while read -r checksum name; do

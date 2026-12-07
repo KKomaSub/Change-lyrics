@@ -1,0 +1,19 @@
+diff --git a/src/pipeline-synth.cpp b/src/pipeline-synth.cpp
+index 9361a48..ead325d 100644
+--- a/src/pipeline-synth.cpp
++++ b/src/pipeline-synth.cpp
+@@ -272,6 +272,14 @@ static bool pinned_encode_src_and_timbre(AceSynth *    ctx,
+             return false;
+         }
+     }
++    // The VAE encoding is deterministic. Identical PCM inputs share the same
++    // latents even though the CLI loads each input into its own buffer.
++    if (have_src_audio && have_ref_audio && !have_src_latents && !have_ref_latents &&
++        src_len == ref_len && s.T_cover > 0 &&
++        std::memcmp(src_audio, ref_audio, (size_t) src_len * 2 * sizeof(float)) == 0) {
++        ref_latents  = s.cover_latents.data();
++        ref_T_latent = s.T_cover;
++    }
+     ops_encode_timbre(ctx, ref_audio, ref_len, ref_latents, ref_T_latent, s);
+     return true;
+ }

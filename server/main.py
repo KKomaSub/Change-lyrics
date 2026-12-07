@@ -7,7 +7,10 @@ from fastapi.responses import FileResponse
 import numpy as np
 import soundfile as sf
 
-from synthesis import HANGUL, active_level, comparable_lyrics, edit_vocals, find_editor, matches_edit
+from synthesis import (
+    HANGUL, SynthesisFailure, active_level, comparable_lyrics, edit_vocals,
+    find_editor, load_transcriber, matches_edit, recognize_candidate,
+)
 
 ROOT=Path(os.environ.get('LYRIC_DATA','jobs')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
 KEY=os.environ.get('LYRIC_KEY',''); MODEL=Path(os.environ.get('YING_DIR','YingMusic-Singer-Plus')).resolve()
@@ -76,11 +79,6 @@ def analyze(id:str):
         update(d,state='queued',progress=0,message='분석 대기'); pool.submit(guarded,d,analyze_worker)
     return {'ok':True}
 
-def load_transcriber():
-    from faster_whisper import WhisperModel
-    return WhisperModel(os.getenv('WHISPER_MODEL', 'small' if DEVICE == 'cpu' else 'large-v3'),
-                        device=DEVICE, compute_type='float16' if DEVICE == 'cuda' else 'int8')
-
 def analyze_worker(d):
     update(d,state='analyzing',progress=5,message='음원 디코딩')
     if state(d)['mode']=='mix':
@@ -90,7 +88,7 @@ def analyze_worker(d):
     else:
         decode(d/'audio.input',d/'vocals.wav'); decode(d/'instrumental.input',d/'instrumental.wav')
     update(d,progress=45,message='가사 인식 모델 로드')
-    model=load_transcriber()
+    model=load_transcriber(DEVICE)
     gen,info=model.transcribe(str(d/'vocals.wav'),beam_size=5,vad_filter=False,condition_on_previous_text=False)
     duration=sf.info(d/'vocals.wav').duration; segments=[]; last=0
     for seg in gen:
@@ -153,23 +151,32 @@ def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     sf.write(source, vocal[left:right], SR, subtype='FLOAT')
     return source, ((start - left) / SR, (end - left) / SR), '\n'.join(lines)
 
-def verified_ace_vocals(editor, recognizer, vocal, segments, index, start, end,
-                        new_text, language, work_dir, on_retry):
+def verified_ace_vocals(editor, vocal, segments, index, start, end,
+                        new_text, language, work_dir, failure_log, on_retry):
     old = vocal[start:end]
     reference = work_dir / 'ref.wav'
     sf.write(reference, old, SR, subtype='FLOAT')
     reference_level = active_level(old, SR)
     language = 'ko' if HANGUL.search(new_text) else language
+    failure = None
     for retry in (False, True):
         source, window, lyrics = None, None, new_text
         if retry:
             on_retry()
-            source, window, lyrics = contextual_audio(vocal, segments, index, start, end,
-                                                      new_text, work_dir)
+            if failure is None:
+                source, window, lyrics = contextual_audio(vocal, segments, index, start, end,
+                                                          new_text, work_dir)
         attempt_dir = work_dir / ('retry' if retry else 'first')
         attempt_dir.mkdir()
-        out = edit_vocals(editor, reference, attempt_dir, lyrics, language,
-                          source=source, window=window, retry=retry)
+        try:
+            out = edit_vocals(editor, reference, attempt_dir, lyrics, language,
+                              source=source, window=window, retry=retry, compact=failure is not None)
+        except SynthesisFailure as exc:
+            failure = str(exc)
+            shutil.copyfile(exc.log_path, failure_log)
+            print(f'보컬 합성 {index + 1}번 구간: {exc} 로그: {failure_log}', file=sys.stderr, flush=True)
+            continue
+        failure = None
         decoded = attempt_dir / 'decoded.wav'
         decode(out, decoded)
         samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
@@ -182,14 +189,11 @@ def verified_ace_vocals(editor, recognizer, vocal, segments, index, start, end,
             continue
         candidate_path = attempt_dir / 'candidate.wav'
         sf.write(candidate_path, candidate, SR, subtype='FLOAT')
-        heard, _ = recognizer.transcribe(str(candidate_path), language=language or None,
-                                         beam_size=5, vad_filter=False,
-                                         condition_on_previous_text=False)
-        heard_text = ''.join(part.text for part in heard)
+        heard_text = recognize_candidate(candidate_path, language, DEVICE)
         if matches_edit(heard_text, new_text, segments[index]['text']):
             gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
-            return fit(candidate * gain, len(old))
-    return None
+            return fit(candidate * gain, len(old)), None
+    return None, failure
 
 def render_worker(d,lyrics):
     s=state(d); update(d,state='rendering',progress=5,message='변경된 가사 비교')
@@ -198,29 +202,33 @@ def render_worker(d,lyrics):
     changes = [(i, text.strip()) for i, text in enumerate(lyrics)
                if comparable_lyrics(segments[i]['text']) != comparable_lyrics(text)
                or (not text.strip() and segments[i]['text'].strip())]
-    if s['mode']=='mix': base,_=sf.read(d/'original.wav',dtype='float32',always_2d=True)
+    if s['mode']=='mix':
+        edited,_=sf.read(d/'original.wav',dtype='float32',always_2d=True)
     else:
-        n=max(len(vocal),len(inst));base=fit(inst,n)+fit(vocal,n)
-    edited=base.copy()
+        edited = fit(inst, max(len(vocal), len(inst)))
+        edited[:len(vocal)] += vocal
     editor = find_editor() if changes else None
-    recognizer = load_transcriber() if editor and any(new for _, new in changes) else None
-    backing = fit(inst, len(base)) if changes else inst
     failed_segments = []
+    last_failure = None
     applied_lyrics = list(lyrics)
     for i,(index,new) in enumerate(changes):
         seg = segments[index]
-        a=max(0,round(seg['start']*SR));b=min(len(vocal),len(base),round(seg['end']*SR));n=b-a
+        a=max(0,round(seg['start']*SR));b=min(len(vocal),len(edited),round(seg['end']*SR));n=b-a
         if n<=0: continue
         old=vocal[a:b]; update(d,progress=10+int(80*i/max(1,len(changes))),message=f'변경 구간 {i+1}/{len(changes)} 합성 중')
         if new and editor is not None:
             def on_retry():
-                update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음을 다시 합성 중')
+                update(d, message=f'변경 구간 {i+1}/{len(changes)} 다시 합성 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
-                replacement = verified_ace_vocals(editor, recognizer, vocal, segments, index,
-                                                  a, b, new, s.get('language'), Path(td), on_retry)
+                replacement, failure = verified_ace_vocals(
+                    editor, vocal, segments, index, a, b, new, s.get('language'),
+                    Path(td), d / 'synthesis-error.log', on_retry,
+                )
             if replacement is None:
                 failed_segments.append(index + 1)
                 applied_lyrics[index] = seg['text']
+                if failure:
+                    last_failure = failure
                 continue
         elif new:
             with tempfile.TemporaryDirectory(dir=d) as td:
@@ -236,14 +244,19 @@ def render_worker(d,lyrics):
         else: replacement=np.zeros_like(old)
         fade=min(round(.035*SR),n//2); weight=np.ones((n,1),dtype=np.float32)
         if fade: weight[:fade,0]=np.linspace(0,1,fade);weight[-fade:,0]=np.linspace(1,0,fade)
-        edited[a:b] += (backing[a:b] + replacement - base[a:b]) * weight
+        edited[a:b] += (fit(inst[a:b], n) + replacement - edited[a:b]) * weight
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
-    clipping=bool(np.max(np.abs(edited))>1); temp=d/'result.tmp.wav';sf.write(temp,np.clip(edited,-1,1),SR,subtype='PCM_16');temp.replace(d/'result.wav')
+    clipping = np.max(edited) > 1 or np.min(edited) < -1
+    np.clip(edited, -1, 1, out=edited)
+    temp = d / 'result.tmp.wav'
+    sf.write(temp, edited, SR, subtype='PCM_16')
+    temp.replace(d / 'result.wav')
     message = '생성 완료'
     if failed_segments:
         indices = ', '.join(str(index) for index in failed_segments[:5])
         more = f' 외 {len(failed_segments) - 5}개' if len(failed_segments) > 5 else ''
-        message = f'{indices}번{more} 수정 가사 확인 실패 · 해당 구간 원본 유지'
+        message = f'{indices}번{more} 수정 실패 · 해당 구간 원본 유지'
+        message += f' ({last_failure})' if last_failure else ' (수정 가사 확인 실패)'
     if clipping:
         message += ' (일부 피크 클리핑 가능)'
     update(d, state='done', progress=100, message=message, edited_lyrics=lyrics,

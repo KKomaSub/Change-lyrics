@@ -1,7 +1,6 @@
 """Local smoke tests without GPU or downloaded model weights."""
 import os, tempfile, unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 import numpy as np, soundfile as sf
 os.environ['LYRIC_KEY']='smoke-test'
@@ -40,18 +39,15 @@ class Pipeline(unittest.TestCase):
             requested = ['하얀하얀 작은 꽃', segments[1]['text']]
             attempts = []
 
-            def fake_editor(editor, reference, work, text, language, *, source, window, retry):
+            def fake_editor(editor, reference, work, text, language, *, source, window, retry, compact):
                 attempts.append((text, window, retry))
                 samples, rate = sf.read(source or reference)
                 output = work / 'edit0.wav'
                 sf.write(output, samples * .8, rate, subtype='FLOAT')
                 return output
 
-            verifier = SimpleNamespace(transcribe=lambda *_, **__: ([SimpleNamespace(
-                text='반짝반짝 작은 별',
-            )], None))
             with patch.object(main, 'find_editor', return_value=('test', 'models')), \
-                 patch.object(main, 'load_transcriber', return_value=verifier), \
+                 patch.object(main, 'recognize_candidate', return_value=segments[0]['text']) as verify, \
                  patch.object(main, 'edit_vocals', side_effect=fake_editor):
                 main.render_worker(d, requested)
                 self.assertEqual(len(attempts), 2)
@@ -61,11 +57,35 @@ class Pipeline(unittest.TestCase):
                 got, _ = sf.read(d / 'result.wav')
                 np.testing.assert_allclose(got, original, atol=4e-5)
 
-                verifier.transcribe = lambda *_, **__: ([SimpleNamespace(text=requested[0])], None)
+                verify.return_value = requested[0]
                 main.render_worker(d, requested)
                 self.assertEqual(main.state(d)['failed_segments'], [])
                 self.assertEqual(main.state(d)['applied_lyrics'], requested)
                 got, _ = sf.read(d / 'result.wav')
                 np.testing.assert_allclose(got[:main.SR // 2], original[:main.SR // 2], atol=4e-5)
+
+    def test_native_failure_keeps_log_and_retries_with_smaller_vae_tiles(self):
+        with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
+            d = Path(directory)
+            backend = d / 'ace-synth-test'
+            backend.write_text("#!/usr/bin/env bash\nprintf 'model allocation failed\\n' >&2\n"
+                               "if [[ \"$*\" == *'--vae-chunk 256'* ]]; then exit 8; fi\n"
+                               "kill -9 $$\n")
+            backend.chmod(0o700)
+            time = np.arange(main.SR) / main.SR
+            vocal = (.10 * np.sin(2 * np.pi * 440 * time))[:, None].repeat(2, axis=1)
+            sf.write(d / 'vocals.wav', vocal, main.SR, subtype='FLOAT')
+            sf.write(d / 'instrumental.wav', np.zeros_like(vocal), main.SR, subtype='FLOAT')
+            lines = [{'start': 0, 'end': 1, 'text': '아침'}]
+            main.update(d, state='ready', mode='split', segments=lines, language='ko')
+            with patch.object(main, 'find_editor', return_value=(backend, d)):
+                main.render_worker(d, ['저녁'])
+
+            result = main.state(d)
+            self.assertEqual(result['failed_segments'], [1])
+            self.assertIn('코드 8', result['message'])
+            self.assertIn('model allocation failed', (d / 'synthesis-error.log').read_text())
+            stored, _ = sf.read(d / 'result.wav')
+            np.testing.assert_allclose(stored, vocal, atol=4e-5)
 
 if __name__=='__main__':unittest.main()
