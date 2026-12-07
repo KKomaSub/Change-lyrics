@@ -136,7 +136,17 @@ def balance_guided_vocals(vocal, backing):
     backing_level = active_level(backing, SR)
     # Bring a masked edit forward without changing the accompaniment track.
     gain = np.clip(backing_level / max(vocal_level, 1e-5), 1.0, 10 ** (4 / 20))
-    return vocal * gain
+    balanced = vocal * gain
+    # Skip the presence boost for dry vocals and mixes where the edit is still
+    # more than 5 dB below the backing after level matching.
+    if len(vocal) < 32 or backing_level <= 1e-5 or vocal_level * gain < backing_level * 10 ** (-5 / 20):
+        return balanced
+
+    from scipy.signal import butter, sosfiltfilt
+
+    presence_filter = butter(2, (1250, 5500), btype='bandpass', fs=SR, output='sos')
+    presence = sosfiltfilt(presence_filter, balanced, axis=0).astype(balanced.dtype)
+    return balanced + presence * (10 ** (2 / 20) - 1)
 
 def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     left, right = start, end

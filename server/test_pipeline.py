@@ -39,6 +39,26 @@ class Pipeline(unittest.TestCase):
         np.testing.assert_allclose(main.balance_guided_vocals(vocal, backing), vocal * 10 ** .2)
         np.testing.assert_array_equal(main.balance_guided_vocals(vocal, backing * .2), vocal)
 
+    def test_guided_mix_brings_out_diction_in_the_presence_band(self):
+        t = np.arange(main.SR) / main.SR
+        fundamental = .12 * np.sin(2 * np.pi * 240 * t)
+        diction = .015 * np.sin(2 * np.pi * 2800 * t)
+        vocal = np.repeat((fundamental + diction)[:, None], 2, axis=1).astype(np.float32)
+        music = np.roll(vocal, 100, axis=0).copy()
+        original_music = music.copy()
+
+        mixed_vocal = main.balance_guided_vocals(vocal, music)
+        interior = slice(main.SR // 10, -main.SR // 10)
+        observed = np.abs(np.fft.rfft(mixed_vocal[interior, 0]))
+        dry = np.abs(np.fft.rfft(vocal[interior, 0]))
+        low_bin, diction_bin = 192, 2240
+        self.assertAlmostEqual(observed[low_bin] / dry[low_bin], 1.0, delta=.01)
+        self.assertGreater(observed[diction_bin] / dry[diction_bin], 1.22)
+        self.assertLess(observed[diction_bin] / dry[diction_bin], 1.27)
+        np.testing.assert_array_equal(music, original_music)
+        np.testing.assert_array_equal(main.balance_guided_vocals(vocal, np.zeros_like(music)), vocal)
+        np.testing.assert_allclose(main.balance_guided_vocals(vocal, music * 4), vocal * 10 ** .2)
+
     def test_english_edit_of_korean_line_uses_english_guide_and_verification(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
             d = Path(directory)
