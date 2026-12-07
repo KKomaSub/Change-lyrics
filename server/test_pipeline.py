@@ -33,6 +33,37 @@ class Pipeline(unittest.TestCase):
             np.testing.assert_allclose(result, audio * (.98 / 1.4), atol=4e-5)
             self.assertIn('클리핑 방지', main.state(d)['message'])
 
+    def test_english_edit_of_korean_line_uses_english_guide_and_verification(self):
+        with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
+            d = Path(directory)
+            t = np.arange(main.SR * 2) / main.SR
+            vocal = np.tile((.1 * np.sin(2 * np.pi * 220 * t))[:, None], (1, 2))
+            sf.write(d / 'vocals.wav', vocal, main.SR, subtype='FLOAT')
+            sf.write(d / 'instrumental.wav', np.zeros_like(vocal), main.SR, subtype='FLOAT')
+            segments = [{'start': 0, 'end': 2, 'text': '어디까지 가나요'}]
+            main.update(d, state='ready', mode='split', segments=segments, language='ko')
+            wanted = "I don't want to do homework"
+            real_run = main.run
+
+            def run_guide(*args, **kwargs):
+                if Path(args[1]).name == 'korean_guide.py':
+                    self.assertEqual(args[-1], 'en')
+                    self.assertEqual(args[4].read_text(), wanted)
+                    sf.write(args[3], vocal, main.SR, subtype='FLOAT')
+                else:
+                    real_run(*args, **kwargs)
+
+            with patch.object(main, 'GUIDE_MODELS', str(d)), \
+                    patch.object(main, 'find_editor', return_value=('ace', d)), \
+                    patch.object(main, 'edit_vocals') as ace, \
+                    patch.object(main, 'run', side_effect=run_guide), \
+                    patch.object(main, 'recognize_candidate', return_value=wanted) as recognize:
+                main.render_worker(d, [wanted])
+                self.assertEqual(recognize.call_args.args[1], 'en')
+                ace.assert_not_called()
+            self.assertEqual(main.state(d)['guided_segments'], [1])
+            self.assertEqual(main.state(d)['failed_segments'], [])
+
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
             d = Path(directory)

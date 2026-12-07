@@ -1,4 +1,4 @@
-"""Generate Korean pronunciation and adapt it to a local vocal reference."""
+"""Generate pronunciation and adapt it to a local vocal reference."""
 import json
 import os
 from pathlib import Path
@@ -18,11 +18,11 @@ def f0_track(audio, world):
     return world.stonemask(audio, f0, times, RATE)
 
 
-def speech_guide(text, style, models, speed):
+def speech_guide(text, style, models, speed, language="ko"):
     from supertonic import TTS
     engine = TTS(model_dir=models, auto_download=False, intra_op_num_threads=2, inter_op_num_threads=1)
     voice = engine.get_voice_style(style)
-    signal, _ = engine.synthesize(text, voice_style=voice, lang="ko", speed=speed)
+    signal, _ = engine.synthesize(text, voice_style=voice, lang=language, speed=speed)
     return np.asarray(signal).ravel(), engine.sample_rate
 
 
@@ -65,7 +65,7 @@ def follow_melody(guide, original_pitch, length, world):
     guide = np.ascontiguousarray(guide, dtype=np.float64)
     energy = np.flatnonzero(abs(guide) > max(np.max(abs(guide)) * 0.018, 1e-6))
     if not len(energy):
-        raise ValueError("한국어 발음 음원을 생성하지 못했습니다.")
+        raise ValueError("가사 발음 음원을 생성하지 못했습니다.")
     guide = guide[max(0, energy[0] - 3 * FRAME):energy[-1] + 10 * FRAME]
     f0 = f0_track(guide, world)
     if not np.any(f0 > 0):
@@ -102,7 +102,7 @@ def follow_melody(guide, original_pitch, length, world):
     return result
 
 
-def generate(reference_file, output_file, text, asset_dir, speed=1.05):
+def generate(reference_file, output_file, text, asset_dir, speed=1.05, language="ko"):
     import librosa
     import pyworld
 
@@ -113,7 +113,7 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05):
     if len(notes) < 16:
         raise ValueError("원본 보컬의 음정을 충분히 찾을 수 없습니다.")
     style = "F1" if np.median(notes) >= 175 else "M1"
-    guide, guide_rate = speech_guide(text, style, asset_dir / "supertonic", speed)
+    guide, guide_rate = speech_guide(text, style, asset_dir / "supertonic", speed, language)
     if guide_rate != RATE:
         guide = librosa.resample(guide, orig_sr=guide_rate, target_sr=RATE)
     converted = convert_timbre(guide, reference, asset_dir / "openvoice-model" / "converter")
@@ -122,6 +122,6 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05):
 
 
 if __name__ == "__main__":
-    reference, output, text_file, assets = map(Path, sys.argv[1:])
+    reference, output, text_file, assets = map(Path, sys.argv[1:5])
     sys.path.insert(0, str(assets / "openvoice-src"))
-    generate(reference, output, text_file.read_text(encoding="utf-8"), assets)
+    generate(reference, output, text_file.read_text(encoding="utf-8"), assets, language=sys.argv[5])

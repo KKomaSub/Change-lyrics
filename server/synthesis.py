@@ -36,6 +36,17 @@ def comparable_lyrics(text):
     return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
 
 
+def lyric_language(text, fallback):
+    normalized = unicodedata.normalize("NFKC", text)
+    if HANGUL.search(normalized):
+        return "ko"
+    if fallback == "ko":
+        letters = [c for c in normalized if c.isalpha()]
+        if letters and all(c.isascii() for c in letters):
+            return "en"
+    return fallback
+
+
 def matches_edit(heard, wanted, original):
     heard, wanted, original = map(comparable_lyrics, (heard, wanted, original))
     if not heard or not wanted:
@@ -82,7 +93,7 @@ def edit_vocals(editor, reference, work_dir, lyrics, language, *,
         "task_type": "repaint" if window else "cover-nofsq",
         "caption": "Solo a cappella sung vocals, clear diction, dry close-miked unaccompanied voice",
         "lyrics": "[Verse]\n" + lyrics,
-        "vocal_language": "ko" if HANGUL.search(lyrics) else language or "unknown",
+        "vocal_language": language or "unknown",
         "synth_model": MODEL_FILES[0],
         "audio_cover_strength": 0.55 if not retry else 0.35,
         "inference_steps": 8 if not retry else 12,

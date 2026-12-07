@@ -9,7 +9,7 @@ import soundfile as sf
 
 from synthesis import (
     HANGUL, SynthesisFailure, active_level, comparable_lyrics, edit_vocals,
-    find_editor, load_transcriber, matches_edit, recognize_candidate,
+    find_editor, load_transcriber, lyric_language, matches_edit, recognize_candidate,
 )
 
 ROOT=Path(os.environ.get('LYRIC_DATA','jobs')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
@@ -171,24 +171,23 @@ def checked_vocals(output, work_dir, original, wanted, original_text, language, 
     gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
     return fit(candidate * gain, len(original))
 
-def guided_korean_vocals(original, wanted, original_text, work_dir):
+def guided_vocals(original, wanted, original_text, language, work_dir):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
     try:
         run(sys.executable, Path(__file__).with_name('korean_guide.py'),
-            source, output, text, GUIDE_MODELS)
+            source, output, text, GUIDE_MODELS, language)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        print(f'한국어 발음 보정 실패: {type(exc).__name__}', file=sys.stderr, flush=True)
+        print(f'발음 보정 실패 ({language}): {type(exc).__name__}', file=sys.stderr, flush=True)
         return None
-    return checked_vocals(output, work_dir, original, wanted, original_text, 'ko')
+    return checked_vocals(output, work_dir, original, wanted, original_text, language)
 
 def verified_ace_vocals(editor, vocal, segments, index, start, end,
                         new_text, language, work_dir, failure_log, on_retry):
     old = vocal[start:end]
     reference = work_dir / 'ref.wav'
     sf.write(reference, old, SR, subtype='FLOAT')
-    language = 'ko' if HANGUL.search(new_text) else language
     failure = None
     for retry in (False, True):
         source, window, lyrics = None, None, new_text
@@ -237,11 +236,13 @@ def render_worker(d,lyrics):
         a=max(0,round(seg['start']*SR));b=min(len(vocal),len(edited),round(seg['end']*SR));n=b-a
         if n<=0: continue
         old=vocal[a:b]; update(d,progress=10+int(80*i/max(1,len(changes))),message=f'변경 구간 {i+1}/{len(changes)} 합성 중')
+        source_language = 'ko' if HANGUL.search(seg['text']) else s.get('language')
+        language = lyric_language(new, source_language)
         replacement = None
-        if new and GUIDE_MODELS and HANGUL.search(new):
-            update(d, message=f'변경 구간 {i+1}/{len(changes)} 한국어 발음 보정 중')
+        if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
+            update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
-                replacement = guided_korean_vocals(old, new, seg['text'], Path(td))
+                replacement = guided_vocals(old, new, seg['text'], language, Path(td))
             if replacement is not None:
                 guided_segments.append(index + 1)
         if replacement is None and new and editor is not None:
@@ -249,7 +250,7 @@ def render_worker(d,lyrics):
                 update(d, message=f'변경 구간 {i+1}/{len(changes)} 다시 합성 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
                 replacement, failure = verified_ace_vocals(
-                    editor, vocal, segments, index, a, b, new, s.get('language'),
+                    editor, vocal, segments, index, a, b, new, language,
                     Path(td), d / 'synthesis-error.log', on_retry,
                 )
             if replacement is None:
@@ -289,7 +290,7 @@ def render_worker(d,lyrics):
         message = f'{indices}번{more} 수정 실패 · 해당 구간 원본 유지'
         message += f' ({last_failure})' if last_failure else ' (수정 가사 확인 실패)'
     if guided_segments:
-        message += f' · 한국어 발음 보정 {len(guided_segments)}구간'
+        message += f' · 발음 보정 {len(guided_segments)}구간'
     if peak_gain < 1:
         message += f' (클리핑 방지를 위해 볼륨 {20 * np.log10(peak_gain):.1f} dB 조정)'
     update(d, state='done', progress=100, message=message, edited_lyrics=lyrics,
