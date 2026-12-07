@@ -6,6 +6,7 @@ import numpy as np, soundfile as sf
 os.environ['LYRIC_KEY']='smoke-test'
 os.environ['LYRIC_DATA']=tempfile.mkdtemp(prefix='lyric-test-')
 import main
+from korean_guide import english_parts
 
 class Pipeline(unittest.TestCase):
     def test_mix_untouched_and_delete(self):
@@ -113,6 +114,35 @@ class Pipeline(unittest.TestCase):
                                  side_effect=["I don't want to work", wanted]) as recognize:
                 replacement = main.guided_vocals(vocal, wanted, original, 'en', d)
                 self.assertEqual(recognize.call_count, 2)
+            np.testing.assert_allclose(replacement, -vocal, atol=4e-5)
+
+    def test_short_english_words_keep_their_boundaries_and_punctuation(self):
+        self.assertEqual(english_parts("I don't want to do homework"), (
+            ["I don't want", "to", "do", "homework"],
+            ["I don't want", "to do", "homework"],
+        ))
+        self.assertEqual(english_parts("We need to go, to run!"), (
+            ["We need", "to", "go,", "to", "run!"],
+            ["We need", "to go,", "to run!"],
+        ))
+
+    def test_short_word_guide_prefers_lyrics_that_survive_the_mix(self):
+        with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
+            d = Path(directory)
+            t = np.arange(main.SR) / main.SR
+            vocal = np.tile((.1 * np.sin(2 * np.pi * 220 * t))[:, None], (1, 2))
+            backing = np.tile((.08 * np.sin(2 * np.pi * 160 * t))[:, None], (1, 2))
+            separate, paired = d / 'separate.wav', d / 'paired.wav'
+            sf.write(separate, vocal, main.SR, subtype='FLOAT')
+            sf.write(paired, -vocal, main.SR, subtype='FLOAT')
+            wanted = "I don't want to do homework"
+
+            with patch.object(main, 'recognize_candidate',
+                              side_effect=["I don't want to work", wanted, wanted]) as recognize:
+                replacement = main.choose_english_guide(
+                    (separate, paired), d, vocal, backing, wanted, '어디까지 가나요',
+                )
+                self.assertEqual(recognize.call_count, 3)
             np.testing.assert_allclose(replacement, -vocal, atol=4e-5)
 
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):

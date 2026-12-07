@@ -169,27 +169,61 @@ def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     sf.write(source, vocal[left:right], SR, subtype='FLOAT')
     return source, ((start - left) / SR, (end - left) / SR), '\n'.join(lines)
 
-def checked_vocals(output, work_dir, original, wanted, original_text, language, offset=0):
+def prepare_vocals(output, work_dir, original, offset=0):
     decoded = work_dir / 'decoded.wav'
     decode(output, decoded)
     samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
     candidate = samples[offset:offset + len(original)]
     if len(candidate) < len(original) * .95 or not np.all(np.isfinite(candidate)):
-        return None, 0.0
+        return None
     level = active_level(candidate, SR)
     reference_level = active_level(original, SR)
     if level < max(1e-5, reference_level * .08):
-        return None, 0.0
+        return None
+    gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
+    return fit(candidate * gain, len(original))
+
+def score_vocals(candidate, work_dir, wanted, original_text, language):
     candidate_path = work_dir / 'candidate.wav'
     sf.write(candidate_path, candidate, SR, subtype='FLOAT')
     heard_text = recognize_candidate(candidate_path, language, DEVICE)
-    score = edit_match_score(heard_text, wanted, original_text)
-    if not score:
-        return None, 0.0
-    gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
-    return fit(candidate * gain, len(original)), score
+    return edit_match_score(heard_text, wanted, original_text)
 
-def guided_vocals(original, wanted, original_text, language, work_dir):
+def checked_vocals(output, work_dir, original, wanted, original_text, language, offset=0):
+    candidate = prepare_vocals(output, work_dir, original, offset)
+    if candidate is None:
+        return None, 0.0
+    score = score_vocals(candidate, work_dir, wanted, original_text, language)
+    return (candidate, score) if score else (None, 0.0)
+
+def choose_english_guide(paths, work_dir, original, backing, wanted, original_text):
+    backing = fit(backing, len(original))
+    has_music = active_level(backing, SR) > 1e-5
+    ranked = []
+    for path in paths:
+        candidate = prepare_vocals(path, work_dir, original)
+        if candidate is None:
+            continue
+        mixed = balance_guided_vocals(candidate, backing) + backing
+        peak = np.max(np.abs(mixed))
+        if peak > 1:
+            mixed *= .98 / peak
+        score = score_vocals(mixed, work_dir, wanted, original_text, 'en')
+        if score == 1.0:
+            if not has_music or score_vocals(candidate, work_dir, wanted, original_text, 'en'):
+                return candidate
+            continue
+        ranked.append((score, candidate))
+
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    if not has_music:
+        return ranked[0][1] if ranked and ranked[0][0] else None
+    for _, candidate in ranked:
+        if score_vocals(candidate, work_dir, wanted, original_text, 'en'):
+            return candidate
+    return None
+
+def guided_vocals(original, wanted, original_text, language, work_dir, backing=None):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
@@ -199,6 +233,9 @@ def guided_vocals(original, wanted, original_text, language, work_dir):
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'발음 보정 실패 ({language}): {type(exc).__name__}', file=sys.stderr, flush=True)
         return None
+    paired = output.with_stem(output.stem + '-paired')
+    if paired.is_file() and backing is not None:
+        return choose_english_guide((output, paired), work_dir, original, backing, wanted, original_text)
     candidate, score = checked_vocals(output, work_dir, original, wanted, original_text, language)
     standard = output.with_stem(output.stem + '-standard')
     if score < 1.0 and standard.is_file():
@@ -259,6 +296,7 @@ def render_worker(d,lyrics):
         seg = segments[index]
         a=max(0,round(seg['start']*SR));b=min(len(vocal),len(edited),round(seg['end']*SR));n=b-a
         if n<=0: continue
+        backing = fit(inst[a:b], n)
         old=vocal[a:b]; update(d,progress=10+int(80*i/max(1,len(changes))),message=f'변경 구간 {i+1}/{len(changes)} 합성 중')
         source_language = 'ko' if HANGUL.search(seg['text']) else s.get('language')
         language = lyric_language(new, source_language)
@@ -266,9 +304,9 @@ def render_worker(d,lyrics):
         if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
-                replacement = guided_vocals(old, new, seg['text'], language, Path(td))
+                replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing)
             if replacement is not None:
-                replacement = balance_guided_vocals(replacement, inst[a:b])
+                replacement = balance_guided_vocals(replacement, backing)
                 guided_segments.append(index + 1)
         if replacement is None and new and editor is not None:
             def on_retry():
@@ -299,7 +337,7 @@ def render_worker(d,lyrics):
             replacement=np.zeros_like(old)
         fade=min(round(.035*SR),n//2); weight=np.ones((n,1),dtype=np.float32)
         if fade: weight[:fade,0]=np.linspace(0,1,fade);weight[-fade:,0]=np.linspace(1,0,fade)
-        edited[a:b] += (fit(inst[a:b], n) + replacement - edited[a:b]) * weight
+        edited[a:b] += (backing + replacement - edited[a:b]) * weight
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
     peak = float(max(np.max(edited), -np.min(edited)))
     peak_gain = .98 / peak if peak > 1 else 1.0

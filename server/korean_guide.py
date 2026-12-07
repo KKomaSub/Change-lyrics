@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import numpy as np
@@ -11,6 +12,7 @@ RATE = 24000
 HOP = 5.0
 FRAME = int(RATE * HOP / 1000)
 GUIDE_SEED = 414
+SHORT_INFINITIVE = re.compile(r"\bto[ \t]+(be|do|go|get|let|put|run|say|see|set|sit|try|use)\b", re.I)
 
 
 def f0_track(audio, world):
@@ -18,15 +20,64 @@ def f0_track(audio, world):
     return world.stonemask(audio, f0, times, RATE)
 
 
-def speech_guide(text, style, models, speed, language="ko"):
+def english_parts(text):
+    separate = []
+    paired = []
+
+    def append_text(part):
+        part = part.strip()
+        if not part:
+            return
+        if separate and not any(c.isalnum() for c in part):
+            separate[-1] += part
+            paired[-1] += part
+        else:
+            separate.append(part)
+            paired.append(part)
+
+    end = 0
+    for match in SHORT_INFINITIVE.finditer(text):
+        append_text(text[end:match.start()])
+        separate.extend((text[match.start():match.start(1)].strip(), match[1]))
+        paired.append(match[0])
+        end = match.end()
+    append_text(text[end:])
+    return separate, paired
+
+
+def speech_guides(text, style, models, speed, language):
     from supertonic import TTS
+    import librosa
+
     engine = TTS(model_dir=models, auto_download=False, intra_op_num_threads=2, inter_op_num_threads=1)
     voice = engine.get_voice_style(style)
-    signal, _ = engine.synthesize(text, voice_style=voice, lang=language, speed=speed)
-    return np.asarray(signal).ravel(), engine.sample_rate
+    separate, paired = english_parts(text) if language == "en" else ([text], [text])
+    if len(separate) == 1:
+        signal, _ = engine.synthesize(text, voice_style=voice, lang=language, speed=speed)
+        return [librosa.resample(np.asarray(signal).ravel(), orig_sr=engine.sample_rate, target_sr=RATE)]
+
+    cache = {}
+    guides = []
+    for parts in (separate, paired):
+        chunks = []
+        for part in parts:
+            if part not in cache:
+                np.random.seed(GUIDE_SEED)
+                signal, _ = engine.synthesize(part, voice_style=voice, lang=language, speed=speed)
+                wave = librosa.resample(np.asarray(signal).ravel().astype(np.float64),
+                                        orig_sr=engine.sample_rate, target_sr=RATE)
+                active_samples = np.flatnonzero(np.abs(wave) > np.max(np.abs(wave)) * .012)
+                if not len(active_samples):
+                    raise ValueError("영어 구절의 발음 음원을 생성하지 못했습니다.")
+                start = max(0, active_samples[0] - FRAME)
+                stop = active_samples[-1] + 2 * FRAME
+                cache[part] = np.pad(wave[start:stop], (0, round(.027 * RATE)))
+            chunks.append(cache[part])
+        guides.append(np.concatenate(chunks))
+    return guides
 
 
-def convert_timbre(guide, reference, model_dir):
+def convert_timbres(guides, reference, model_dir):
     import librosa
     import torch
     from openvoice.mel_processing import spectrogram_torch
@@ -50,15 +101,20 @@ def convert_timbre(guide, reference, model_dir):
         samples = librosa.resample(samples, orig_sr=RATE, target_sr=rate)
         return spectrogram_torch(torch.tensor(samples, dtype=torch.float32)[None], *args, center=False)
 
+    converted_guides = []
     with torch.inference_mode():
-        guide_spec = spectrogram(guide)
-        source_voice = model.ref_enc(guide_spec.transpose(1, 2)).unsqueeze(-1)
         target_voice = model.ref_enc(spectrogram(reference).transpose(1, 2)).unsqueeze(-1)
-        converted = model.voice_conversion(
-            guide_spec, torch.tensor([guide_spec.size(-1)]),
-            sid_src=source_voice, sid_tgt=target_voice, tau=0.3,
-        )[0][0, 0].cpu().numpy().astype(np.float64)
-    return librosa.resample(converted, orig_sr=rate, target_sr=RATE)
+        noise_state = torch.get_rng_state()
+        for guide in guides:
+            guide_spec = spectrogram(guide)
+            source_voice = model.ref_enc(guide_spec.transpose(1, 2)).unsqueeze(-1)
+            torch.set_rng_state(noise_state)
+            converted = model.voice_conversion(
+                guide_spec, torch.tensor([guide_spec.size(-1)]),
+                sid_src=source_voice, sid_tgt=target_voice, tau=0.3,
+            )[0][0, 0].cpu().numpy().astype(np.float64)
+            converted_guides.append(librosa.resample(converted, orig_sr=rate, target_sr=RATE))
+    return converted_guides
 
 
 def analyze_guide(guide, world):
@@ -132,21 +188,19 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
     if len(notes) < 16:
         raise ValueError("원본 보컬의 음정을 충분히 찾을 수 없습니다.")
     style = "F1" if np.median(notes) >= 175 else "M1"
-    guide, guide_rate = speech_guide(text, style, asset_dir / "supertonic", speed, language)
-    if guide_rate != RATE:
-        guide = librosa.resample(guide, orig_sr=guide_rate, target_sr=RATE)
-    converted = convert_timbre(guide, reference, asset_dir / "openvoice-model" / "converter")
-    speech = analyze_guide(guide, pyworld)
-    timbre = analyze_guide(converted, pyworld)
-    # Use the speech guide's articulation for both languages. English gets
-    # more of the converted spectral color while retaining its speech timing.
+    guides = speech_guides(text, style, asset_dir / "supertonic", speed, language)
+    colors = convert_timbres(guides, reference, asset_dir / "openvoice-model" / "converter")
+    outputs = [output_file, output_file.with_stem(output_file.stem + "-paired")]
     weight = .75 if language == "en" else .50
-    clear_frames = pronunciation_frames(speech, timbre, weight) if np.any(speech[0] > 0) else timbre
-    result = follow_melody(clear_frames, original_pitch, len(reference), pyworld)
-    sf.write(output_file, result, RATE, subtype="FLOAT")
-    if clear_frames is not timbre and np.any(timbre[0] > 0):
-        standard = follow_melody(timbre, original_pitch, len(reference), pyworld)
-        sf.write(output_file.with_stem(output_file.stem + "-standard"), standard, RATE, subtype="FLOAT")
+    for guide, color, path in zip(guides, colors, outputs):
+        speech = analyze_guide(guide, pyworld)
+        timbre = analyze_guide(color, pyworld)
+        clear_frames = pronunciation_frames(speech, timbre, weight) if np.any(speech[0] > 0) else timbre
+        result = follow_melody(clear_frames, original_pitch, len(reference), pyworld)
+        sf.write(path, result, RATE, subtype="FLOAT")
+        if len(guides) == 1 and clear_frames is not timbre and np.any(timbre[0] > 0):
+            standard = follow_melody(timbre, original_pitch, len(reference), pyworld)
+            sf.write(path.with_stem(path.stem + "-standard"), standard, RATE, subtype="FLOAT")
 
 
 if __name__ == "__main__":
