@@ -131,6 +131,15 @@ def fit(x,n):
     if len(x)>=n: return x[:n].copy()
     return np.pad(x,((0,n-len(x)),(0,0)))
 
+def mix_edited_segment(original, vocal, backing):
+    length = len(original)
+    fade = min(round(.035 * SR), length // 2)
+    weight = np.ones((length, 1), dtype=np.float32)
+    if fade:
+        weight[:fade, 0] = np.linspace(0, 1, fade)
+        weight[-fade:, 0] = np.linspace(1, 0, fade)
+    return original + (backing + vocal - original) * weight
+
 def balance_guided_vocals(vocal, backing):
     vocal_level = active_level(vocal, SR)
     backing_level = active_level(backing, SR)
@@ -169,7 +178,7 @@ def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     sf.write(source, vocal[left:right], SR, subtype='FLOAT')
     return source, ((start - left) / SR, (end - left) / SR), '\n'.join(lines)
 
-def prepare_vocals(output, work_dir, original, offset=0):
+def prepare_vocals(output, work_dir, original, offset=0, *, match_reference_level=False):
     decoded = work_dir / 'decoded.wav'
     decode(output, decoded)
     samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
@@ -180,11 +189,16 @@ def prepare_vocals(output, work_dir, original, offset=0):
     reference_level = active_level(original, SR)
     if level < max(1e-5, reference_level * .08):
         return None
-    gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
+    gain = reference_level / level
+    if not match_reference_level:
+        gain = min(gain, 1.8, .98 / np.max(np.abs(candidate)))
     return fit(candidate * gain, len(original))
 
 def score_vocals(candidate, work_dir, wanted, original_text, language):
     candidate_path = work_dir / 'candidate.wav'
+    peak = np.max(np.abs(candidate))
+    if peak > 1:
+        candidate = candidate * (.98 / peak)
     sf.write(candidate_path, candidate, SR, subtype='FLOAT')
     heard_text = recognize_candidate(candidate_path, language, DEVICE)
     return edit_match_score(heard_text, wanted, original_text)
@@ -196,18 +210,19 @@ def checked_vocals(output, work_dir, original, wanted, original_text, language, 
     score = score_vocals(candidate, work_dir, wanted, original_text, language)
     return (candidate, score) if score else (None, 0.0)
 
-def choose_english_guide(paths, work_dir, original, backing, wanted, original_text):
+def choose_english_guide(paths, work_dir, original, backing, wanted, original_text, original_mix=None):
     backing = fit(backing, len(original))
+    if original_mix is None:
+        original_mix = original + backing
     has_music = active_level(backing, SR) > 1e-5
     ranked = []
     for path in paths:
-        candidate = prepare_vocals(path, work_dir, original)
+        # The guide model can output quiet but valid floating-point audio.
+        # Match the original vocal level and handle headroom after mixing.
+        candidate = prepare_vocals(path, work_dir, original, match_reference_level=True)
         if candidate is None:
             continue
-        mixed = balance_guided_vocals(candidate, backing) + backing
-        peak = np.max(np.abs(mixed))
-        if peak > 1:
-            mixed *= .98 / peak
+        mixed = mix_edited_segment(original_mix, balance_guided_vocals(candidate, backing), backing)
         score = score_vocals(mixed, work_dir, wanted, original_text, 'en')
         if score == 1.0:
             if not has_music or score_vocals(candidate, work_dir, wanted, original_text, 'en'):
@@ -223,7 +238,7 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
             return candidate
     return None
 
-def guided_vocals(original, wanted, original_text, language, work_dir, backing=None):
+def guided_vocals(original, wanted, original_text, language, work_dir, backing=None, original_mix=None):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
@@ -238,7 +253,7 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
         waveform_paths = [p.with_stem(p.stem + '-wave') for p in (output, paired)]
         existing = [p for p in waveform_paths if p.is_file()]
         return choose_english_guide((*existing, output, paired), work_dir, original, backing,
-                                    wanted, original_text)
+                                    wanted, original_text, original_mix)
     candidate, score = checked_vocals(output, work_dir, original, wanted, original_text, language)
     standard = output.with_stem(output.stem + '-standard')
     if score < 1.0 and standard.is_file():
@@ -307,7 +322,8 @@ def render_worker(d,lyrics):
         if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
-                replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing)
+                replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing,
+                                            edited[a:b])
             if replacement is not None:
                 replacement = balance_guided_vocals(replacement, backing)
                 guided_segments.append(index + 1)
@@ -338,9 +354,7 @@ def render_worker(d,lyrics):
                 replacement=fit(replacement,n)
         elif replacement is None:
             replacement=np.zeros_like(old)
-        fade=min(round(.035*SR),n//2); weight=np.ones((n,1),dtype=np.float32)
-        if fade: weight[:fade,0]=np.linspace(0,1,fade);weight[-fade:,0]=np.linspace(1,0,fade)
-        edited[a:b] += (backing + replacement - edited[a:b]) * weight
+        edited[a:b] = mix_edited_segment(edited[a:b], replacement, backing)
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
     peak = float(max(np.max(edited), -np.min(edited)))
     peak_gain = .98 / peak if peak > 1 else 1.0

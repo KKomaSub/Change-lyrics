@@ -137,13 +137,33 @@ class Pipeline(unittest.TestCase):
             sf.write(paired, -vocal, main.SR, subtype='FLOAT')
             wanted = "I don't want to do homework"
 
-            with patch.object(main, 'recognize_candidate',
-                              side_effect=["I don't want to work", wanted, wanted]) as recognize:
+            original_mix = vocal + backing + .02
+            heard = iter(["I don't want to work", wanted, wanted])
+            analyzed = []
+
+            def recognize_mix(path, *args):
+                samples, _ = sf.read(path)
+                analyzed.append(samples)
+                return next(heard)
+
+            with patch.object(main, 'recognize_candidate', side_effect=recognize_mix) as recognize:
                 replacement = main.choose_english_guide(
-                    (separate, paired), d, vocal, backing, wanted, '어디까지 가나요',
+                    (separate, paired), d, vocal, backing, wanted, '어디까지 가나요', original_mix,
                 )
                 self.assertEqual(recognize.call_count, 3)
             np.testing.assert_allclose(replacement, -vocal, atol=4e-5)
+            for samples in analyzed[:2]:
+                np.testing.assert_allclose(samples[[0, -1]], original_mix[[0, -1]], atol=4e-5)
+
+    def test_quiet_english_guide_matches_the_reference_before_the_mix(self):
+        with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
+            d = Path(directory)
+            t = np.arange(main.SR) / main.SR
+            vocal = np.tile((.3 * np.sin(2 * np.pi * 330 * t))[:, None], (1, 2))
+            path = d / 'guide.wav'
+            sf.write(path, vocal / 6, main.SR, subtype='FLOAT')
+            candidate = main.prepare_vocals(path, d, vocal, match_reference_level=True)
+            np.testing.assert_allclose(candidate, vocal, atol=4e-5)
 
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
