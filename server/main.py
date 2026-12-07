@@ -235,7 +235,10 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
         return None
     paired = output.with_stem(output.stem + '-paired')
     if paired.is_file() and backing is not None:
-        return choose_english_guide((output, paired), work_dir, original, backing, wanted, original_text)
+        waveform_paths = [p.with_stem(p.stem + '-wave') for p in (output, paired)]
+        existing = [p for p in waveform_paths if p.is_file()]
+        return choose_english_guide((*existing, output, paired), work_dir, original, backing,
+                                    wanted, original_text)
     candidate, score = checked_vocals(output, work_dir, original, wanted, original_text, language)
     standard = output.with_stem(output.stem + '-standard')
     if score < 1.0 and standard.is_file():

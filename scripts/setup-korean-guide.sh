@@ -5,13 +5,18 @@ python="$1"
 assets="$2"
 openvoice_ref=74a1d147b17a8c3092dd5430504bd83ef6c7eb23
 
+dependencies="$("$python" -c 'import sys; print(sys.prefix)')/.lyric-guide-v2"
+if [[ ! -f "$dependencies" ]]; then
+    "$python" -m pip install -r server/requirements.txt -r server/requirements-guide.txt
+    touch "$dependencies"
+fi
+
 if [[ -f "$assets/.ready-v1" ]]; then
     exit 0
 fi
 
 mkdir -p "$assets"
 echo "한국어 발음 모드 모델을 준비합니다(최초 한 번, 약 520 MB)."
-"$python" -m pip install -r server/requirements.txt -r server/requirements-guide.txt
 
 if [[ ! -d "$assets/openvoice-src/.git" ]]; then
     git init "$assets/openvoice-src"

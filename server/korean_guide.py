@@ -144,14 +144,66 @@ def pronunciation_frames(speech, timbre, color_weight):
     return pitch, envelope, aperiodic
 
 
+def melody_span(original_pitch):
+    notes = np.flatnonzero(original_pitch > 0)
+    return notes, max(0, int(notes[0]) - 8), min(len(original_pitch), int(notes[-1]) + 17)
+
+
+def waveform_melody(guide, original_pitch, length, world, preserve_consonants):
+    from parselmouth import Sound
+    from parselmouth.praat import call
+    from scipy.ndimage import binary_closing, gaussian_filter1d
+
+    active = np.flatnonzero(abs(guide) > max(np.max(abs(guide)) * .012, 1e-6))
+    if not len(active):
+        return None
+    guide = np.ascontiguousarray(guide[max(0, active[0] - 5 * FRAME):active[-1] + 10 * FRAME],
+                                  dtype=np.float64)
+    manipulation = call(Sound(guide, RATE), "To Manipulation", .01, 65., 850.)
+    pitch = call(manipulation, "Extract pitch tier")
+    if not call(pitch, "Get number of points"):
+        return None
+    duration = call(manipulation, "Extract duration tier")
+
+    notes, start, finish = melody_span(original_pitch)
+    frame_duration = HOP / 1000
+    target = (finish - start) * frame_duration
+    f0 = f0_track(guide, world)
+    source_time = np.linspace(0, len(guide) / RATE, len(f0))
+    ratio = target / source_time[-1]
+    stretch = np.full_like(source_time, ratio)
+    if preserve_consonants and ratio > 1:
+        voiced = gaussian_filter1d(binary_closing(f0 > 0, iterations=2).astype(float), 1.6)
+        voiced_duration = np.trapz(voiced, source_time)
+        if voiced_duration > 0:
+            unvoiced = (1 + ratio) / 2
+            stretch = unvoiced + voiced * (target - unvoiced * source_time[-1]) / voiced_duration
+
+    # Express the reference melody in the guide's clock before PSOLA stretches it.
+    steps = np.diff(source_time) * (stretch[1:] + stretch[:-1]) / 2
+    new_time = np.r_[0., np.cumsum(steps)]
+    target_pitch = np.interp(start + new_time / frame_duration, notes, original_pitch[notes])
+    call(pitch, "Remove points between", 0, source_time[-1])
+    for time, frequency, factor in zip(source_time, target_pitch, stretch):
+        call(pitch, "Add point", time, frequency)
+        call(duration, "Add point", time, factor)
+    call([pitch, manipulation], "Replace pitch tier")
+    call([duration, manipulation], "Replace duration tier")
+
+    samples = call(manipulation, "Get resynthesis (overlap-add)").values[0]
+    offset = start * FRAME
+    count = min(length - offset, len(samples), round(target * RATE))
+    output = np.zeros(length, dtype=np.float64)
+    output[offset:offset + count] = samples[:count]
+    return output
+
+
 def follow_melody(analysis, original_pitch, length, world):
     f0, spectrum, aperiodic = analysis
     if not np.any(f0 > 0):
         raise ValueError("생성한 음원에서 모음 구간을 찾지 못했습니다.")
 
-    notes = np.flatnonzero(original_pitch > 0)
-    start = max(0, int(notes[0]) - 8)
-    finish = min(len(original_pitch), int(notes[-1]) + 17)
+    notes, start, finish = melody_span(original_pitch)
     frames = finish - start
     voiced = f0 > 0
     consonant_stretch = min(1.0, frames / len(f0))
@@ -198,6 +250,14 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
         clear_frames = pronunciation_frames(speech, timbre, weight) if np.any(speech[0] > 0) else timbre
         result = follow_melody(clear_frames, original_pitch, len(reference), pyworld)
         sf.write(path, result, RATE, subtype="FLOAT")
+        if len(guides) == 2:
+            try:
+                waveform = waveform_melody(color, original_pitch, len(reference), pyworld,
+                                           preserve_consonants=path == output_file)
+                if waveform is not None:
+                    sf.write(path.with_stem(path.stem + "-wave"), waveform, RATE, subtype="FLOAT")
+            except (ImportError, RuntimeError, ValueError) as exc:
+                print(f"보컬 파형 합성 실패: {exc}", file=sys.stderr, flush=True)
         if len(guides) == 1 and clear_frames is not timbre and np.any(timbre[0] > 0):
             standard = follow_melody(timbre, original_pitch, len(reference), pyworld)
             sf.write(path.with_stem(path.stem + "-standard"), standard, RATE, subtype="FLOAT")
