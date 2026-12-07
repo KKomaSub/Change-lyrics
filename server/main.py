@@ -15,6 +15,7 @@ from synthesis import (
 ROOT=Path(os.environ.get('LYRIC_DATA','jobs')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
 KEY=os.environ.get('LYRIC_KEY',''); MODEL=Path(os.environ.get('YING_DIR','YingMusic-Singer-Plus')).resolve()
 PY=os.environ.get('YING_PYTHON',sys.executable); DEVICE=os.environ.get('LYRIC_DEVICE','cpu')
+GUIDE_MODELS = os.getenv('LYRIC_GUIDE_MODEL_DIR')
 MAX_BYTES=100_000_000; SR=44100
 app=FastAPI(title='Lyric Edit'); pool=ThreadPoolExecutor(max_workers=1); lock=threading.RLock()
 
@@ -151,12 +152,42 @@ def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     sf.write(source, vocal[left:right], SR, subtype='FLOAT')
     return source, ((start - left) / SR, (end - left) / SR), '\n'.join(lines)
 
+def checked_vocals(output, work_dir, original, wanted, original_text, language, offset=0):
+    decoded = work_dir / 'decoded.wav'
+    decode(output, decoded)
+    samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
+    candidate = samples[offset:offset + len(original)]
+    if len(candidate) < len(original) * .95 or not np.all(np.isfinite(candidate)):
+        return None
+    level = active_level(candidate, SR)
+    reference_level = active_level(original, SR)
+    if level < max(1e-5, reference_level * .08):
+        return None
+    candidate_path = work_dir / 'candidate.wav'
+    sf.write(candidate_path, candidate, SR, subtype='FLOAT')
+    heard_text = recognize_candidate(candidate_path, language, DEVICE)
+    if not matches_edit(heard_text, wanted, original_text):
+        return None
+    gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
+    return fit(candidate * gain, len(original))
+
+def guided_korean_vocals(original, wanted, original_text, work_dir):
+    source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
+    sf.write(source, original, SR, subtype='FLOAT')
+    text.write_text(wanted, encoding='utf-8')
+    try:
+        run(sys.executable, Path(__file__).with_name('korean_guide.py'),
+            source, output, text, GUIDE_MODELS)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f'한국어 발음 보정 실패: {type(exc).__name__}', file=sys.stderr, flush=True)
+        return None
+    return checked_vocals(output, work_dir, original, wanted, original_text, 'ko')
+
 def verified_ace_vocals(editor, vocal, segments, index, start, end,
                         new_text, language, work_dir, failure_log, on_retry):
     old = vocal[start:end]
     reference = work_dir / 'ref.wav'
     sf.write(reference, old, SR, subtype='FLOAT')
-    reference_level = active_level(old, SR)
     language = 'ko' if HANGUL.search(new_text) else language
     failure = None
     for retry in (False, True):
@@ -177,22 +208,11 @@ def verified_ace_vocals(editor, vocal, segments, index, start, end,
             print(f'보컬 합성 {index + 1}번 구간: {exc} 로그: {failure_log}', file=sys.stderr, flush=True)
             continue
         failure = None
-        decoded = attempt_dir / 'decoded.wav'
-        decode(out, decoded)
-        samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
         offset = round(window[0] * SR) if window else 0
-        candidate = samples[offset:offset + len(old)]
-        if len(candidate) < len(old) * .95 or not np.all(np.isfinite(candidate)):
-            continue
-        level = active_level(candidate, SR)
-        if level < max(1e-5, reference_level * .08):
-            continue
-        candidate_path = attempt_dir / 'candidate.wav'
-        sf.write(candidate_path, candidate, SR, subtype='FLOAT')
-        heard_text = recognize_candidate(candidate_path, language, DEVICE)
-        if matches_edit(heard_text, new_text, segments[index]['text']):
-            gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
-            return fit(candidate * gain, len(old)), None
+        candidate = checked_vocals(out, attempt_dir, old, new_text, segments[index]['text'],
+                                   language, offset)
+        if candidate is not None:
+            return candidate, None
     return None, failure
 
 def render_worker(d,lyrics):
@@ -209,6 +229,7 @@ def render_worker(d,lyrics):
         edited[:len(vocal)] += vocal
     editor = find_editor() if changes else None
     failed_segments = []
+    guided_segments = []
     last_failure = None
     applied_lyrics = list(lyrics)
     for i,(index,new) in enumerate(changes):
@@ -216,7 +237,14 @@ def render_worker(d,lyrics):
         a=max(0,round(seg['start']*SR));b=min(len(vocal),len(edited),round(seg['end']*SR));n=b-a
         if n<=0: continue
         old=vocal[a:b]; update(d,progress=10+int(80*i/max(1,len(changes))),message=f'변경 구간 {i+1}/{len(changes)} 합성 중')
-        if new and editor is not None:
+        replacement = None
+        if new and GUIDE_MODELS and HANGUL.search(new):
+            update(d, message=f'변경 구간 {i+1}/{len(changes)} 한국어 발음 보정 중')
+            with tempfile.TemporaryDirectory(dir=d) as td:
+                replacement = guided_korean_vocals(old, new, seg['text'], Path(td))
+            if replacement is not None:
+                guided_segments.append(index + 1)
+        if replacement is None and new and editor is not None:
             def on_retry():
                 update(d, message=f'변경 구간 {i+1}/{len(changes)} 다시 합성 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
@@ -230,7 +258,7 @@ def render_worker(d,lyrics):
                 if failure:
                     last_failure = failure
                 continue
-        elif new:
+        elif replacement is None and new:
             with tempfile.TemporaryDirectory(dir=d) as td:
                 td=Path(td); ref=td/'ref.wav'; out=td/'out.wav'; decoded=td/'decoded.wav';sf.write(ref,old,SR,subtype='FLOAT')
                 run(PY,MODEL/'infer_api.py','--ref_audio',ref,'--melody_audio',ref,'--ref_text',seg['text'].replace('|',' '),'--target_text',new,'--output',out,cwd=MODEL)
@@ -241,13 +269,16 @@ def render_worker(d,lyrics):
                 if abs(ratio-1)>.015:
                     adjusted=td/'fit.wav';run('ffmpeg','-nostdin','-v','error','-y','-i',decoded,'-af',f'atempo={ratio:.8f}','-c:a','pcm_f32le',adjusted); replacement,_=sf.read(adjusted,dtype='float32',always_2d=True)
                 replacement=fit(replacement,n)
-        else: replacement=np.zeros_like(old)
+        elif replacement is None:
+            replacement=np.zeros_like(old)
         fade=min(round(.035*SR),n//2); weight=np.ones((n,1),dtype=np.float32)
         if fade: weight[:fade,0]=np.linspace(0,1,fade);weight[-fade:,0]=np.linspace(1,0,fade)
         edited[a:b] += (fit(inst[a:b], n) + replacement - edited[a:b]) * weight
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
-    clipping = np.max(edited) > 1 or np.min(edited) < -1
-    np.clip(edited, -1, 1, out=edited)
+    peak = float(max(np.max(edited), -np.min(edited)))
+    peak_gain = .98 / peak if peak > 1 else 1.0
+    if peak_gain < 1:
+        edited *= peak_gain
     temp = d / 'result.tmp.wav'
     sf.write(temp, edited, SR, subtype='PCM_16')
     temp.replace(d / 'result.wav')
@@ -257,10 +288,13 @@ def render_worker(d,lyrics):
         more = f' 외 {len(failed_segments) - 5}개' if len(failed_segments) > 5 else ''
         message = f'{indices}번{more} 수정 실패 · 해당 구간 원본 유지'
         message += f' ({last_failure})' if last_failure else ' (수정 가사 확인 실패)'
-    if clipping:
-        message += ' (일부 피크 클리핑 가능)'
+    if guided_segments:
+        message += f' · 한국어 발음 보정 {len(guided_segments)}구간'
+    if peak_gain < 1:
+        message += f' (클리핑 방지를 위해 볼륨 {20 * np.log10(peak_gain):.1f} dB 조정)'
     update(d, state='done', progress=100, message=message, edited_lyrics=lyrics,
-           applied_lyrics=applied_lyrics, failed_segments=failed_segments)
+           applied_lyrics=applied_lyrics, failed_segments=failed_segments,
+           guided_segments=guided_segments)
 
 @app.get('/jobs/{id}/result',dependencies=[Depends(auth)])
 def result(id:str):

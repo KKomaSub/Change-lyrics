@@ -59,6 +59,7 @@ def load_transcriber(device):
     return WhisperModel(
         os.getenv("WHISPER_MODEL", "small" if device == "cpu" else "large-v3"),
         device=device, compute_type="float16" if device == "cuda" else "int8",
+        cpu_threads=min(4, os.cpu_count() or 1) if device == "cpu" else 0,
     )
 
 

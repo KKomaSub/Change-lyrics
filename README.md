@@ -21,6 +21,10 @@ bash start-cpu.sh
 
 서버가 실행되면 `http://127.0.0.1:8765/healthz`에서 상태를 확인합니다. `singing_editor_installed`가 `true`이면 실행 파일과 모델 파일을 찾은 상태입니다. 액세스 키는 `.runtime/access-key`에 저장됩니다.
 
+### 한국어 가사가 잘 수정되지 않을 때
+
+`bash start-cpu.sh --guided-korean`으로 한국어 발음 보정 모드를 켤 수 있습니다. 새 모델은 첫 실행 때 약 520 MB를 받습니다. 새 가사의 한국어 발음을 먼저 만든 뒤 원곡의 음정과 참조 음색을 적용합니다. 이 과정에서 원곡의 창법과 구간 안의 가사 배치는 달라질 수 있습니다. 발음 검사를 통과한 구간만 적용하고, 앱에 적용된 구간 수를 표시합니다.
+
 ### 휴대전화에서 접속
 
 - 같은 신뢰 가능한 Wi-Fi에서 테스트하려면 `LYRIC_LISTEN_HOST=0.0.0.0 bash start-cpu.sh`로 실행하고 앱에 `http://PC의내부IP:8765`와 액세스 키를 입력합니다. 이 방식의 HTTP 요청은 암호화되지 않습니다.
@@ -31,6 +35,7 @@ bash start-cpu.sh
 
 - 파일당 100 MB, 음원당 10분, 한 번에 한 작업을 처리합니다. 분석과 생성의 완료율은 작업 단계와 구간 수를 기준으로 표시합니다.
 - 결과는 44.1 kHz 스테레오 WAV입니다. 재합성한 구간은 음색, 발음, 멜로디가 원본과 달라질 수 있습니다. 원곡 파일에서 보컬을 분리하는 경우 분리 오차도 영향을 줍니다.
+- 합친 음량이 WAV의 최대치를 넘으면 신호 전체를 같은 비율로 줄여 피크가 잘리지 않도록 합니다. 적용할 때 결과 화면에 조정량을 표시합니다.
 - 새 보컬을 가사 인식 모델로 검사합니다. 첫 합성이 불명확하면 주변 가사와 보컬을 참고해 한 번 더 합성합니다. 두 결과에서 모두 수정 가사를 확인하기 어려우면 해당 구간을 원본으로 유지하고 결과 화면에 구간 번호를 표시합니다. 인식 결과와 실제 청취 품질은 차이가 날 수 있습니다.
 - 멜로디와 음색의 참조 구간이 같으면 오디오 인코딩을 한 번만 실행합니다. 합성 중에는 가사 검사 모델을 메모리에 함께 올리지 않습니다. 합성기가 첫 시도에서 종료되면 더 작은 오디오 단위로 재시도하고, 최근 합성 오류 로그를 해당 작업 폴더의 `synthesis-error.log`에 남깁니다.
 - 업로드 및 결과 파일은 실행 PC의 `.runtime/jobs` 아래에 남습니다. 보관할 필요가 없는 작업은 앱과 서버에서 해당 작업을 종료한 뒤 해당 폴더에서 삭제할 수 있습니다.
@@ -47,3 +52,5 @@ bash start-cpu.sh
 | `connect-cloudflare.sh` | 실행 중인 서버를 Cloudflare Tunnel에 연결 |
 
 [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) · [acestep.cpp](https://github.com/ai-joe-git/acestep.cpp) · [양자화 모델](https://huggingface.co/Serveurperso/ACE-Step-1.5-GGUF)
+
+[Supertonic 3](https://huggingface.co/Supertone/supertonic-3) · [OpenVoice V2](https://github.com/myshell-ai/OpenVoice) · [WORLD](https://github.com/mmorise/World)

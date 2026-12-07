@@ -97,6 +97,11 @@ export LYRIC_DEVICE=cpu
 export LYRIC_DATA="${LYRIC_DATA:-$runtime/jobs}"
 export HF_HOME="${HF_HOME:-$runtime/huggingface}"
 export TORCH_HOME="${TORCH_HOME:-$runtime/torch}"
+if [[ "${1:-}" == "--guided-korean" ]]; then
+    export LYRIC_GUIDE_MODEL_DIR="$runtime/guided-korean"
+    bash scripts/setup-korean-guide.sh "$venv/bin/python" "$LYRIC_GUIDE_MODEL_DIR"
+    echo "한국어 발음 보정 모드로 시작합니다."
+fi
 cd server
 exec "$venv/bin/python" -m uvicorn main:app \
     --host "${LYRIC_LISTEN_HOST:-127.0.0.1}" --port "${LYRIC_PORT:-8765}" --workers 1

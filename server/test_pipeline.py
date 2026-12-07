@@ -20,6 +20,19 @@ class Pipeline(unittest.TestCase):
     def test_decode(self):
         d=main.ROOT/'decode';d.mkdir();x=np.zeros((8000,1),np.float32);sf.write(d/'input.wav',x,8000);main.decode(d/'input.wav',d/'output.wav');info=sf.info(d/'output.wav');self.assertEqual(info.samplerate,44100);self.assertEqual(info.channels,2)
 
+    def test_mix_with_excess_peaks_is_scaled_without_hard_clipping(self):
+        with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
+            d = Path(directory)
+            audio = np.array([[-1.4, 0.4], [-1.1, 1.3], [0.3, -0.1]], dtype=np.float32)
+            for name, signal in (('original.wav', audio), ('vocals.wav', audio / 2),
+                                 ('instrumental.wav', audio / 2)):
+                sf.write(d / name, signal, main.SR, subtype='FLOAT')
+            main.update(d, state='ready', mode='mix', segments=[], language='ko')
+            main.render_worker(d, [])
+            result, _ = sf.read(d / 'result.wav')
+            np.testing.assert_allclose(result, audio * (.98 / 1.4), atol=4e-5)
+            self.assertIn('클리핑 방지', main.state(d)['message'])
+
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
             d = Path(directory)
