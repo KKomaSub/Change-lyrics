@@ -47,13 +47,13 @@ def lyric_language(text, fallback):
     return fallback
 
 
-def matches_edit(heard, wanted, original):
+def edit_match_score(heard, wanted, original):
     heard, wanted, original = map(comparable_lyrics, (heard, wanted, original))
     if not heard or not wanted:
-        return False
+        return 0.0
     match = SequenceMatcher(None, heard, wanted, autojunk=False).ratio()
     original_match = SequenceMatcher(None, heard, original, autojunk=False).ratio()
-    return match >= 0.65 and match > original_match
+    return match if match >= 0.65 and match > original_match else 0.0
 
 
 def active_level(audio, sample_rate):

@@ -33,6 +33,12 @@ class Pipeline(unittest.TestCase):
             np.testing.assert_allclose(result, audio * (.98 / 1.4), atol=4e-5)
             self.assertIn('클리핑 방지', main.state(d)['message'])
 
+    def test_guided_mix_raises_masked_vocals_by_at_most_four_db(self):
+        vocal = np.full((main.SR, 2), .1, dtype=np.float32)
+        backing = np.full_like(vocal, .25)
+        np.testing.assert_allclose(main.balance_guided_vocals(vocal, backing), vocal * 10 ** .2)
+        np.testing.assert_array_equal(main.balance_guided_vocals(vocal, backing * .2), vocal)
+
     def test_english_edit_of_korean_line_uses_english_guide_and_verification(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
             d = Path(directory)
@@ -50,6 +56,7 @@ class Pipeline(unittest.TestCase):
                     self.assertEqual(args[-1], 'en')
                     self.assertEqual(args[4].read_text(), wanted)
                     sf.write(args[3], vocal, main.SR, subtype='FLOAT')
+                    sf.write(args[3].with_stem('guide-standard'), -vocal, main.SR, subtype='FLOAT')
                 else:
                     real_run(*args, **kwargs)
 
@@ -60,9 +67,33 @@ class Pipeline(unittest.TestCase):
                     patch.object(main, 'recognize_candidate', return_value=wanted) as recognize:
                 main.render_worker(d, [wanted])
                 self.assertEqual(recognize.call_args.args[1], 'en')
+                self.assertEqual(recognize.call_count, 1)
                 ace.assert_not_called()
             self.assertEqual(main.state(d)['guided_segments'], [1])
             self.assertEqual(main.state(d)['failed_segments'], [])
+
+    def test_guided_edit_chooses_the_take_with_more_intelligible_lyrics(self):
+        with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
+            d = Path(directory)
+            t = np.arange(main.SR) / main.SR
+            vocal = np.tile((.1 * np.sin(2 * np.pi * 220 * t))[:, None], (1, 2))
+            wanted = "I don't want to do homework"
+            original = '어디까지 가나요'
+            real_run = main.run
+
+            def run_guide(*args, **kwargs):
+                if Path(args[1]).name == 'korean_guide.py':
+                    sf.write(args[3], vocal, main.SR, subtype='FLOAT')
+                    sf.write(args[3].with_stem('guide-standard'), -vocal, main.SR, subtype='FLOAT')
+                else:
+                    real_run(*args, **kwargs)
+
+            with patch.object(main, 'run', side_effect=run_guide), \
+                    patch.object(main, 'recognize_candidate',
+                                 side_effect=["I don't want to work", wanted]) as recognize:
+                replacement = main.guided_vocals(vocal, wanted, original, 'en', d)
+                self.assertEqual(recognize.call_count, 2)
+            np.testing.assert_allclose(replacement, -vocal, atol=4e-5)
 
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:

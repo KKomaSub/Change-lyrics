@@ -8,8 +8,8 @@ import numpy as np
 import soundfile as sf
 
 from synthesis import (
-    HANGUL, SynthesisFailure, active_level, comparable_lyrics, edit_vocals,
-    find_editor, load_transcriber, lyric_language, matches_edit, recognize_candidate,
+    HANGUL, SynthesisFailure, active_level, comparable_lyrics, edit_match_score,
+    edit_vocals, find_editor, load_transcriber, lyric_language, recognize_candidate,
 )
 
 ROOT=Path(os.environ.get('LYRIC_DATA','jobs')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
@@ -131,6 +131,13 @@ def fit(x,n):
     if len(x)>=n: return x[:n].copy()
     return np.pad(x,((0,n-len(x)),(0,0)))
 
+def balance_guided_vocals(vocal, backing):
+    vocal_level = active_level(vocal, SR)
+    backing_level = active_level(backing, SR)
+    # Bring a masked edit forward without changing the accompaniment track.
+    gain = np.clip(backing_level / max(vocal_level, 1e-5), 1.0, 10 ** (4 / 20))
+    return vocal * gain
+
 def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     left, right = start, end
     lines = [new_text]
@@ -158,18 +165,19 @@ def checked_vocals(output, work_dir, original, wanted, original_text, language, 
     samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
     candidate = samples[offset:offset + len(original)]
     if len(candidate) < len(original) * .95 or not np.all(np.isfinite(candidate)):
-        return None
+        return None, 0.0
     level = active_level(candidate, SR)
     reference_level = active_level(original, SR)
     if level < max(1e-5, reference_level * .08):
-        return None
+        return None, 0.0
     candidate_path = work_dir / 'candidate.wav'
     sf.write(candidate_path, candidate, SR, subtype='FLOAT')
     heard_text = recognize_candidate(candidate_path, language, DEVICE)
-    if not matches_edit(heard_text, wanted, original_text):
-        return None
+    score = edit_match_score(heard_text, wanted, original_text)
+    if not score:
+        return None, 0.0
     gain = min(reference_level / level, 1.8, .98 / np.max(np.abs(candidate)))
-    return fit(candidate * gain, len(original))
+    return fit(candidate * gain, len(original)), score
 
 def guided_vocals(original, wanted, original_text, language, work_dir):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
@@ -181,7 +189,13 @@ def guided_vocals(original, wanted, original_text, language, work_dir):
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'발음 보정 실패 ({language}): {type(exc).__name__}', file=sys.stderr, flush=True)
         return None
-    return checked_vocals(output, work_dir, original, wanted, original_text, language)
+    candidate, score = checked_vocals(output, work_dir, original, wanted, original_text, language)
+    standard = output.with_stem(output.stem + '-standard')
+    if score < 1.0 and standard.is_file():
+        backup, backup_score = checked_vocals(standard, work_dir, original, wanted, original_text, language)
+        if backup_score > score:
+            return backup
+    return candidate
 
 def verified_ace_vocals(editor, vocal, segments, index, start, end,
                         new_text, language, work_dir, failure_log, on_retry):
@@ -208,8 +222,8 @@ def verified_ace_vocals(editor, vocal, segments, index, start, end,
             continue
         failure = None
         offset = round(window[0] * SR) if window else 0
-        candidate = checked_vocals(out, attempt_dir, old, new_text, segments[index]['text'],
-                                   language, offset)
+        candidate, _ = checked_vocals(out, attempt_dir, old, new_text, segments[index]['text'],
+                                      language, offset)
         if candidate is not None:
             return candidate, None
     return None, failure
@@ -244,6 +258,7 @@ def render_worker(d,lyrics):
             with tempfile.TemporaryDirectory(dir=d) as td:
                 replacement = guided_vocals(old, new, seg['text'], language, Path(td))
             if replacement is not None:
+                replacement = balance_guided_vocals(replacement, inst[a:b])
                 guided_segments.append(index + 1)
         if replacement is None and new and editor is not None:
             def on_retry():

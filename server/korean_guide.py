@@ -61,18 +61,37 @@ def convert_timbre(guide, reference, model_dir):
     return librosa.resample(converted, orig_sr=rate, target_sr=RATE)
 
 
-def follow_melody(guide, original_pitch, length, world):
+def analyze_guide(guide, world):
     guide = np.ascontiguousarray(guide, dtype=np.float64)
     energy = np.flatnonzero(abs(guide) > max(np.max(abs(guide)) * 0.018, 1e-6))
     if not len(energy):
         raise ValueError("가사 발음 음원을 생성하지 못했습니다.")
     guide = guide[max(0, energy[0] - 3 * FRAME):energy[-1] + 10 * FRAME]
     f0 = f0_track(guide, world)
-    if not np.any(f0 > 0):
-        raise ValueError("생성한 음원에서 모음 구간을 찾지 못했습니다.")
     times = np.arange(len(f0)) * HOP / 1000
     spectrum = world.cheaptrick(guide, f0, times, RATE, f0_floor=65)
     aperiodic = world.d4c(guide, f0, times, RATE, fft_size=(spectrum.shape[1] - 1) * 2)
+    return f0, spectrum, aperiodic
+
+
+def pronunciation_frames(speech, timbre, color_weight):
+    pitch, spectrum, aperiodic = speech
+    _, color, _ = timbre
+    indexes = np.rint(np.linspace(0, len(color) - 1, len(spectrum))).astype(int)
+    aligned = color[indexes]
+    color_energy = np.maximum(aligned.mean(axis=1, keepdims=True), 1e-9)
+    aligned *= spectrum.mean(axis=1, keepdims=True) / color_energy
+    # Borrow the reference tone without overwriting the guide's vowel and
+    # consonant timing or its aperiodic excitation.
+    envelope = np.exp((1 - color_weight) * np.log(np.maximum(spectrum, 1e-12))
+                      + color_weight * np.log(np.maximum(aligned, 1e-12)))
+    return pitch, envelope, aperiodic
+
+
+def follow_melody(analysis, original_pitch, length, world):
+    f0, spectrum, aperiodic = analysis
+    if not np.any(f0 > 0):
+        raise ValueError("생성한 음원에서 모음 구간을 찾지 못했습니다.")
 
     notes = np.flatnonzero(original_pitch > 0)
     start = max(0, int(notes[0]) - 8)
@@ -117,8 +136,17 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
     if guide_rate != RATE:
         guide = librosa.resample(guide, orig_sr=guide_rate, target_sr=RATE)
     converted = convert_timbre(guide, reference, asset_dir / "openvoice-model" / "converter")
-    result = follow_melody(converted, original_pitch, len(reference), pyworld)
+    speech = analyze_guide(guide, pyworld)
+    timbre = analyze_guide(converted, pyworld)
+    # Use the speech guide's articulation for both languages. English gets
+    # more of the converted spectral color while retaining its speech timing.
+    weight = .75 if language == "en" else .50
+    clear_frames = pronunciation_frames(speech, timbre, weight) if np.any(speech[0] > 0) else timbre
+    result = follow_melody(clear_frames, original_pitch, len(reference), pyworld)
     sf.write(output_file, result, RATE, subtype="FLOAT")
+    if clear_frames is not timbre and np.any(timbre[0] > 0):
+        standard = follow_melody(timbre, original_pitch, len(reference), pyworld)
+        sf.write(output_file.with_stem(output_file.stem + "-standard"), standard, RATE, subtype="FLOAT")
 
 
 if __name__ == "__main__":
