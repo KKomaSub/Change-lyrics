@@ -170,6 +170,23 @@ def limit_guide_transients(vocal, reference):
     ramp = gaussian_filter1d(gain, sigma=.002 * SR, mode='nearest')
     return vocal * np.minimum(gain, ramp)[:, None]
 
+def follow_vocal_dynamics(vocal, reference):
+    from scipy.ndimage import gaussian_filter1d
+
+    hop = SR // 200
+    frames = np.arange(0, len(vocal), hop)
+    sizes = np.diff(np.r_[frames, len(vocal)])
+
+    def envelope(samples):
+        power = np.mean(samples ** 2, axis=1)
+        rms = np.add.reduceat(power, frames) / sizes
+        return np.sqrt(gaussian_filter1d(rms, sigma=.035 * SR / hop))
+
+    ratio = envelope(reference) / np.maximum(envelope(vocal), .02)
+    gain = np.clip(ratio ** .28, .70, 1.22)
+    smooth = np.interp(np.arange(len(vocal)), frames + sizes / 2, gain)
+    return vocal * smooth.astype(vocal.dtype)[:, None]
+
 def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     left, right = start, end
     lines = [new_text]
@@ -235,7 +252,9 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
         candidate = prepare_vocals(path, work_dir, original, match_reference_level=True)
         if candidate is None:
             continue
-        if path.stem.endswith(('-rhythm', '-connected')):
+        if path.stem.endswith('-rhythm-clear'):
+            candidate = follow_vocal_dynamics(candidate, original)
+        if path.stem.endswith(('-rhythm-clear', '-rhythm', '-connected')):
             candidate = limit_guide_transients(candidate, original)
         mixed = mix_edited_segment(original_mix, balance_guided_vocals(candidate, backing), backing)
         score = score_vocals(mixed, work_dir, wanted, original_text, 'en')
@@ -267,7 +286,8 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
         return None
     paired = output.with_stem(output.stem + '-paired')
     if paired.is_file() and backing is not None:
-        waveform_paths = [output.with_stem(output.stem + '-rhythm'),
+        waveform_paths = [output.with_stem(output.stem + '-rhythm-clear'),
+                          output.with_stem(output.stem + '-rhythm'),
                           output.with_stem(output.stem + '-connected')]
         waveform_paths.extend(p.with_stem(p.stem + '-wave') for p in (output, paired))
         existing = [p for p in waveform_paths if p.is_file()]

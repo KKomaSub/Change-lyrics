@@ -112,3 +112,29 @@ def rhythm_anchors(reference, guide, original, wanted, sample_rate, hop):
         return None
     target = tuned[np.asarray(offsets[1:-1]) - 1]
     return guide_starts[1:], target
+
+
+def articulate_timing(seconds, voiced, source, destination, smooth_mapping):
+    """Give held vowels more of each beat while keeping the word anchors."""
+    from scipy.integrate import cumulative_trapezoid
+    from scipy.ndimage import binary_closing, distance_transform_edt, gaussian_filter1d
+
+    voiced = binary_closing(voiced, iterations=1)
+    distance = distance_transform_edt(np.r_[False, voiced, False])[1:-1]
+    vowel = gaussian_filter1d(np.clip((distance - 1) / 3, 0, 1), 1.4)
+    mapping = np.empty_like(seconds)
+
+    for left, right, entry, exit in zip(source[:-1], source[1:], destination[:-1], destination[1:]):
+        inside = (seconds >= left) & (seconds <= right)
+        ticks = np.r_[left, seconds[(seconds > left) & (seconds < right)], right]
+        core = np.interp(ticks, seconds, vowel)
+        area = cumulative_trapezoid(core, ticks, initial=0)
+        ratio = (exit - entry) / (right - left)
+        base = min(ratio, 1.3)
+        if area[-1] < .012:
+            mapped = entry + ratio * (ticks - left)
+        else:
+            remaining = exit - entry - base * (right - left)
+            mapped = entry + base * (ticks - left) + remaining * area / area[-1]
+        mapping[inside] = np.interp(seconds[inside], ticks, mapped)
+    return .30 * smooth_mapping + .70 * mapping

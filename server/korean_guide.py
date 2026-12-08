@@ -47,9 +47,11 @@ def english_parts(text):
 
 
 def speech_guides(text, style, models, speed, language):
+    from onnxruntime import disable_telemetry_events
     from supertonic import TTS
     import librosa
 
+    disable_telemetry_events()
     engine = TTS(model_dir=models, auto_download=False, intra_op_num_threads=2, inter_op_num_threads=1)
     voice = engine.get_voice_style(style)
     separate, paired = english_parts(text) if language == "en" else ([text], [text])
@@ -164,7 +166,8 @@ def trim_waveform_guide(guide):
     return None
 
 
-def waveform_melody(guide, original_pitch, length, world, preserve_consonants, anchors=None):
+def waveform_melody(guide, original_pitch, length, world, preserve_consonants, anchors=None,
+                    articulate_words=False):
     from parselmouth import Sound
     from parselmouth.praat import call
     from scipy.ndimage import binary_closing, gaussian_filter1d
@@ -209,6 +212,9 @@ def waveform_melody(guide, original_pitch, length, world, preserve_consonants, a
         if np.any(local_rates < .3) or np.any(local_rates > 9):
             return None
         new_time = PchipInterpolator(source, destination)(source_time)
+        if articulate_words:
+            from rhythm import articulate_timing
+            new_time = articulate_timing(source_time, f0 > 0, source, destination, new_time)
         stretch = np.maximum(.25, np.gradient(new_time, source_time))
     target_pitch = np.interp(start + new_time / frame_duration, notes, original_pitch[notes])
     call(pitch, "Remove points between", 0, source_time[-1])
@@ -282,6 +288,12 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
                 anchors = (rhythm_anchors(reference, spoken_guide, original_text, text, RATE, FRAME)
                            if spoken_guide is not None else None)
                 if anchors is not None:
+                    articulated = waveform_melody(colors[-1], original_pitch, len(reference), pyworld,
+                                                   preserve_consonants=False, anchors=anchors,
+                                                   articulate_words=True)
+                    if articulated is not None:
+                        path = output_file.with_stem(output_file.stem + "-rhythm-clear")
+                        sf.write(path, articulated, RATE, subtype="FLOAT")
                     waveform = waveform_melody(colors[-1], original_pitch, len(reference), pyworld,
                                                preserve_consonants=False, anchors=anchors)
                     if waveform is not None:

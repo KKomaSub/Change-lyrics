@@ -7,7 +7,7 @@ os.environ['LYRIC_KEY']='smoke-test'
 os.environ['LYRIC_DATA']=tempfile.mkdtemp(prefix='lyric-test-')
 import main
 from korean_guide import english_parts
-from rhythm import snap_onsets
+from rhythm import articulate_timing, snap_onsets
 
 class Pipeline(unittest.TestCase):
     def test_mix_untouched_and_delete(self):
@@ -182,6 +182,17 @@ class Pipeline(unittest.TestCase):
         salience = np.array([.11, .75, .94, .14, .73, .13])
         np.testing.assert_array_equal(snap_onsets(rough, peaks, salience), [.59, 1.14, 1.73])
         self.assertIsNone(snap_onsets(rough, peaks[:2], salience[:2]))
+
+    def test_consonants_stay_short_between_fixed_word_anchors(self):
+        seconds = np.linspace(0, .4, 81)
+        voiced = ((seconds > .05) & (seconds < .17)) | ((seconds > .24) & (seconds < .36))
+        source = np.array([0., .2, .4])
+        target = np.array([0., .7, 1.4])
+        uniform = seconds * (1.4 / .4)
+        adjusted = articulate_timing(seconds, voiced, source, target, uniform)
+        np.testing.assert_allclose(adjusted[[0, 40, 80]], target)
+        self.assertTrue(np.all(np.diff(adjusted) > 0))
+        self.assertLess(adjusted[5], uniform[5] * .65)
 
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
