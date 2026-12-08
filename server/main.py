@@ -16,6 +16,7 @@ ROOT=Path(os.environ.get('LYRIC_DATA','jobs')).resolve(); ROOT.mkdir(parents=Tru
 KEY=os.environ.get('LYRIC_KEY',''); MODEL=Path(os.environ.get('YING_DIR','YingMusic-Singer-Plus')).resolve()
 PY=os.environ.get('YING_PYTHON',sys.executable); DEVICE=os.environ.get('LYRIC_DEVICE','cpu')
 GUIDE_MODELS = os.getenv('LYRIC_GUIDE_MODEL_DIR')
+SINGER_MODELS = os.getenv('LYRIC_SINGER_MODEL_DIR')
 MAX_BYTES=100_000_000; SR=44100
 app=FastAPI(title='Lyric Edit'); pool=ThreadPoolExecutor(max_workers=1); lock=threading.RLock()
 
@@ -102,7 +103,8 @@ def analyze_worker(d):
 
 @app.get('/healthz')
 def health():
-    return {'service': 'lyric-edit-origin', 'singing_editor_installed': find_editor() is not None}
+    return {'service': 'lyric-edit-origin', 'singing_editor_installed': find_editor() is not None,
+            'singer_conversion_enabled': bool(SINGER_MODELS)}
 
 @app.get('/jobs/{id}',dependencies=[Depends(auth)])
 def get(id:str): return state(folder(id))
@@ -316,6 +318,59 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
             return backup
     return candidate
 
+def wav_gain(peak):
+    return .98 / peak if peak > 1 else 1.0
+
+
+def exported_line_matches(mixed, gain, work, wanted, language):
+    path = work / 'export-check.wav'
+    sf.write(path, mixed * gain, SR, subtype='PCM_16')
+    heard = recognize_candidate(path, language, DEVICE)
+    return comparable_lyrics(heard) == comparable_lyrics(wanted)
+
+
+def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted, original_text, language, work,
+                      *, song_peak):
+    reference = vocals[start:stop]
+    (work / 'language.txt').write_text(language or '')
+    sf.write(work / 'guide.wav', guide, SR, subtype='FLOAT')
+    sf.write(work / 'reference.wav', reference, SR, subtype='FLOAT')
+    for name, context in [('before', vocals[max(0, start - 8 * SR):start]),
+                          ('after', vocals[stop:stop + 8 * SR])]:
+        if len(context):
+            sf.write(work / (name + '.wav'), context, SR, subtype='FLOAT')
+    try:
+        run(sys.executable, Path(__file__).with_name('convert_singer.py'), SINGER_MODELS, work)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        print(f'가수 음색 변환 실패: {exc}', file=sys.stderr, flush=True)
+        return None, '가수 음색 변환 실행 실패'
+    takes = json.loads((work / 'takes.json').read_text())
+    if not takes:
+        return None, '원곡 가수 음색 유사도 확인 실패'
+    from singer_reference import FinalVoiceCheck
+    voice_check = FinalVoiceCheck(SINGER_MODELS, reference, guide, SR)
+    for name in takes:
+        candidate = prepare_vocals(work / name, work, reference, match_reference_level=True)
+        if candidate is None:
+            continue
+        candidate = limit_guide_transients(candidate, reference)
+        if score_vocals(candidate, work, wanted, original_text, language) != 1.0:
+            continue
+        levels = [candidate]
+        if active_level(backing, SR) > 1e-5:
+            forward = 10 ** (2.5 / 20)
+            levels.extend([candidate * forward, balance_guided_vocals(candidate, backing) * forward])
+        for take in levels:
+            if not voice_check.improves(take):
+                continue
+            mixed = mix_edited_segment(original_mix, take, backing)
+            gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
+            if not exported_line_matches(mixed, gain, work, wanted, language):
+                continue
+            if take is candidate or score_vocals(take, work, wanted, original_text, language) == 1.0:
+                return take, None
+    return None, '가수 음색 변환 후 수정 가사 확인 실패'
+
 def verified_ace_vocals(editor, vocal, segments, index, start, end,
                         new_text, language, work_dir, failure_log, on_retry):
     old = vocal[start:end]
@@ -363,6 +418,8 @@ def render_worker(d,lyrics):
     failed_segments = []
     guided_segments = []
     singer_segments = []
+    converted_segments = []
+    export_checks = {}
     last_failure = None
     applied_lyrics = list(lyrics)
     for i,(index,new) in enumerate(changes):
@@ -374,14 +431,16 @@ def render_worker(d,lyrics):
         source_language = 'ko' if HANGUL.search(seg['text']) else s.get('language')
         language = lyric_language(new, source_language)
         replacement = None
+        used_guide = False
+        used_singer = []
         if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
                 replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing,
-                                            edited[a:b], on_singer=lambda: singer_segments.append(index + 1))
+                                            edited[a:b], on_singer=lambda: used_singer.append(index + 1))
             if replacement is not None:
                 replacement = balance_guided_vocals(replacement, backing)
-                guided_segments.append(index + 1)
+                used_guide = True
         if replacement is None and new and editor is not None:
             def on_retry():
                 update(d, message=f'변경 구간 {i+1}/{len(changes)} 다시 합성 중')
@@ -409,10 +468,50 @@ def render_worker(d,lyrics):
                 replacement=fit(replacement,n)
         elif replacement is None:
             replacement=np.zeros_like(old)
-        edited[a:b] = mix_edited_segment(edited[a:b], replacement, backing)
+        if SINGER_MODELS and new:
+            update(d, message=f'변경 구간 {i+1}/{len(changes)} 원곡 가수 음색으로 변환 중')
+            song_peak = max(float(edited.max()), float(-edited.min()))
+            with tempfile.TemporaryDirectory(dir=d) as td:
+                replacement, failure = convert_sung_line(
+                    replacement, vocal, a, b, backing, edited[a:b], new, seg['text'], language, Path(td),
+                    song_peak=song_peak)
+            if replacement is None:
+                failed_segments.append(index + 1)
+                applied_lyrics[index] = seg['text']
+                last_failure = failure
+                continue
+            converted_segments.append(index + 1)
+        if used_guide:
+            guided_segments.append(index + 1)
+            singer_segments.extend(used_singer)
+        mixed = mix_edited_segment(edited[a:b], replacement, backing)
+        if SINGER_MODELS and new:
+            checked_gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
+            export_checks[index] = (checked_gain, a, b, language, edited[a:b].copy())
+        edited[a:b] = mixed
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
-    peak = float(max(np.max(edited), -np.min(edited)))
-    peak_gain = .98 / peak if peak > 1 else 1.0
+    # A later edit or a restored line can change the gain of the whole track.
+    # Recheck affected lines at the actual PCM export level.
+    with tempfile.TemporaryDirectory(dir=d) as td:
+        while True:
+            peak_gain = wav_gain(max(float(edited.max()), float(-edited.min())))
+            for index, (gain, a, b, language, original_mix) in list(export_checks.items()):
+                if gain == peak_gain:
+                    continue
+                if exported_line_matches(edited[a:b], peak_gain, Path(td), lyrics[index], language):
+                    export_checks[index] = (peak_gain, a, b, language, original_mix)
+                    continue
+                edited[a:b] = original_mix
+                applied_lyrics[index] = segments[index]['text']
+                failed_segments.append(index + 1)
+                last_failure = '최종 WAV에서 수정 가사 확인 실패'
+                for successes in (converted_segments, guided_segments, singer_segments):
+                    if index + 1 in successes:
+                        successes.remove(index + 1)
+                del export_checks[index]
+                break
+            else:
+                break
     if peak_gain < 1:
         edited *= peak_gain
     temp = d / 'result.tmp.wav'
@@ -426,13 +525,16 @@ def render_worker(d,lyrics):
         message += f' ({last_failure})' if last_failure else ' (수정 가사 확인 실패)'
     if guided_segments:
         message += f' · 발음 보정 {len(guided_segments)}구간'
-    if singer_segments:
+    if converted_segments:
+        message += f' · 가수 음색 변환 {len(converted_segments)}구간'
+    elif singer_segments:
         message += f' · 원곡 음색 반영 {len(singer_segments)}구간'
     if peak_gain < 1:
         message += f' (클리핑 방지를 위해 볼륨 {20 * np.log10(peak_gain):.1f} dB 조정)'
     update(d, state='done', progress=100, message=message, edited_lyrics=lyrics,
            applied_lyrics=applied_lyrics, failed_segments=failed_segments,
-           guided_segments=guided_segments, singer_segments=singer_segments)
+           guided_segments=guided_segments, singer_segments=singer_segments,
+           converted_segments=converted_segments)
 
 @app.get('/jobs/{id}/result',dependencies=[Depends(auth)])
 def result(id:str):

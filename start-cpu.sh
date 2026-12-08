@@ -97,10 +97,15 @@ export LYRIC_DEVICE=cpu
 export LYRIC_DATA="${LYRIC_DATA:-$runtime/jobs}"
 export HF_HOME="${HF_HOME:-$runtime/huggingface}"
 export TORCH_HOME="${TORCH_HOME:-$runtime/torch}"
-if [[ "${1:-}" == "--guided-korean" ]]; then
+if [[ "${1:-}" == "--guided-korean" || "${1:-}" == "--singer" ]]; then
     export LYRIC_GUIDE_MODEL_DIR="$runtime/guided-korean"
     bash scripts/setup-korean-guide.sh "$venv/bin/python" "$LYRIC_GUIDE_MODEL_DIR"
     echo "한국어 발음 보정 모드로 시작합니다."
+fi
+if [[ "${1:-}" == "--singer" ]]; then
+    export LYRIC_SINGER_MODEL_DIR="$runtime/singer"
+    bash scripts/setup-singer.sh "$venv/bin/python" "$LYRIC_SINGER_MODEL_DIR"
+    echo "원곡 가수 음색 변환 모드로 시작합니다."
 fi
 cd server
 exec "$venv/bin/python" -m uvicorn main:app \

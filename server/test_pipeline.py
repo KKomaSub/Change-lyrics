@@ -183,6 +183,50 @@ class Pipeline(unittest.TestCase):
         np.testing.assert_array_equal(snap_onsets(rough, peaks, salience), [.59, 1.14, 1.73])
         self.assertIsNone(snap_onsets(rough, peaks[:2], salience[:2]))
 
+    def test_failed_voice_conversion_keeps_original_and_reports_segment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            time = np.arange(main.SR) / main.SR
+            vocal = np.tile((.08 * np.sin(2 * np.pi * 300 * time))[:, None], (1, 2)).astype('float32')
+            backing = vocal[::-1] * .25
+            for name, audio in [('original', vocal + backing), ('vocals', vocal), ('instrumental', backing)]:
+                sf.write(folder / (name + '.wav'), audio, main.SR, subtype='FLOAT')
+            main.update(folder, mode='mix', state='ready', language='ko',
+                        segments=[{'start': 0, 'end': 1, 'text': '원곡'}])
+            with patch.object(main, 'GUIDE_MODELS', 'ready'), patch.object(main, 'SINGER_MODELS', 'ready'), \
+                    patch.object(main, 'guided_vocals', return_value=vocal), \
+                    patch.object(main, 'convert_sung_line') as convert:
+                convert.return_value = (None, '음색 확인 실패')
+                main.render_worker(folder, ['new lyrics'])
+                self.assertEqual(main.state(folder)['converted_segments'], [])
+                self.assertEqual(main.state(folder)['applied_lyrics'], ['원곡'])
+                result, _ = sf.read(folder / 'result.wav')
+                np.testing.assert_allclose(result, vocal + backing, atol=4e-5)
+                convert.return_value = (-vocal, None)
+                main.render_worker(folder, ['new lyrics'])
+                self.assertEqual(main.state(folder)['converted_segments'], [1])
+
+    def test_louder_second_edit_rechecks_first_at_export_volume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            vocal = np.full((2 * main.SR, 2), .1, dtype='float32')
+            for name, audio in [('original', vocal), ('vocals', vocal), ('instrumental', vocal * 0)]:
+                sf.write(folder / (name + '.wav'), audio, main.SR, subtype='FLOAT')
+            segments = [{'start': i, 'end': i + 1, 'text': '원곡'} for i in range(2)]
+            main.update(folder, mode='mix', state='ready', language='ko', segments=segments)
+            phrase = vocal[:main.SR]
+            with patch.object(main, 'SINGER_MODELS', 'ready'), patch.object(main, 'GUIDE_MODELS', 'ready'), \
+                    patch.object(main, 'guided_vocals', return_value=phrase), \
+                    patch.object(main, 'convert_sung_line', side_effect=[(phrase * 2, None), (phrase * 20, None)]), \
+                    patch.object(main, 'exported_line_matches', return_value=False) as check:
+                main.render_worker(folder, ['first', 'second'])
+            check.assert_called_once()
+            self.assertEqual(check.call_args.args[3], 'first')
+            self.assertEqual(main.state(folder)['applied_lyrics'], ['원곡', 'second'])
+            self.assertEqual(main.state(folder)['converted_segments'], [2])
+            result, _ = sf.read(folder / 'result.wav')
+            np.testing.assert_allclose(result[:main.SR], phrase * .49, atol=4e-5)
+
     def test_recorded_vowels_preserve_stereo_length_and_skip_unrelated_notes(self):
         try:
             import pyworld

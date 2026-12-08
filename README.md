@@ -27,6 +27,12 @@ bash start-cpu.sh
 
 영어에서 `to do`처럼 짧은 단어가 붙고 한글과 영어의 음절 수가 맞는 구절은 원곡 보컬의 음절 시작점을 분석해 영어 단어가 들어오는 박자를 맞춥니다. 박자에 맞춰 늘어나는 시간은 주로 모음에 배분하고 원곡 보컬의 음량 변화를 일부 반영합니다. 원곡과 새 가사의 음정이 겹치는 모음에서는 원래 보컬의 울림을 새 모음에 적용합니다. 자음에는 새 가사의 발음을 사용합니다. 변환 전후 보컬의 주파수 대역별 에너지를 원곡과 비교해 가까워진 후보를 먼저 검사합니다. 이 결과를 반주와 합쳐 검사하고, 가사가 불명확하면 다른 합성 후보도 비교합니다. 최종 WAV의 피크는 합친 뒤 조정합니다.
 
+### 원곡 가수의 목소리로 다시 부르기
+
+기존 서버를 멈춘 뒤 프로젝트 폴더에서 `bash start-cpu.sh --singer`를 실행합니다. 첫 실행에는 기존 발음 모델에 더해 약 2.31 GB를 받습니다. 무료 CPU 모드이며 이후 음원 처리는 PC에서 실행됩니다. 서버 상태 응답에서 `singer_conversion_enabled`를 확인할 수 있습니다.
+
+이 모드는 새 가사와 박자가 들어간 보컬을 만든 뒤 Seed-VC의 44.1 kHz 노래 모델로 음색을 다시 합성합니다. 수정할 구간의 보컬과 음색이 가까운 주변 구절을 함께 참조하며, 입력 보컬의 음정과 길이를 따릅니다. 음량 보정까지 적용한 보컬에서 두 음성 모델(CAMPPlus, Resemblyzer)이 모두 원곡과 더 가까워졌다고 측정한 후보를 대상으로 최종 반주 믹스와 단독 보컬의 가사를 검사합니다. 통과하면 결과에 **가수 음색 변환**이 표시됩니다. 변환이나 검사가 실패한 구간은 원곡을 유지합니다. CPU 처리 시간은 구절 길이와 장비에 따라 달라집니다.
+
 ### 휴대전화에서 접속
 
 - 같은 신뢰 가능한 Wi-Fi에서 테스트하려면 `LYRIC_LISTEN_HOST=0.0.0.0 bash start-cpu.sh`로 실행하고 앱에 `http://PC의내부IP:8765`와 액세스 키를 입력합니다. 이 방식의 HTTP 요청은 암호화되지 않습니다.
@@ -55,4 +61,4 @@ bash start-cpu.sh
 
 [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) · [acestep.cpp](https://github.com/ai-joe-git/acestep.cpp) · [양자화 모델](https://huggingface.co/Serveurperso/ACE-Step-1.5-GGUF)
 
-[Supertonic 3](https://huggingface.co/Supertone/supertonic-3) · [OpenVoice V2](https://github.com/myshell-ai/OpenVoice) · [WORLD](https://github.com/mmorise/World)
+[Supertonic 3](https://huggingface.co/Supertone/supertonic-3) · [OpenVoice V2](https://github.com/myshell-ai/OpenVoice) · [WORLD](https://github.com/mmorise/World) · [Seed-VC](https://github.com/Plachtaa/seed-vc)
