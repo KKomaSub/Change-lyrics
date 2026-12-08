@@ -165,6 +165,15 @@ class Pipeline(unittest.TestCase):
             candidate = main.prepare_vocals(path, d, vocal, match_reference_level=True)
             np.testing.assert_allclose(candidate, vocal, atol=4e-5)
 
+    def test_english_onset_peak_does_not_lower_the_entire_phrase(self):
+        t = np.arange(main.SR) / main.SR
+        reference = np.tile((.5 * np.sin(2 * np.pi * 300 * t))[:, None], (1, 2))
+        vocal = reference.copy()
+        vocal[4000] = [2, -2]
+        limited = main.limit_guide_transients(vocal, reference)
+        self.assertLessEqual(np.max(np.abs(limited)), np.max(np.abs(reference)))
+        np.testing.assert_allclose(limited[8000:], reference[8000:], rtol=0, atol=1e-12)
+
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
             d = Path(directory)

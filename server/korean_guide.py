@@ -12,6 +12,7 @@ RATE = 24000
 HOP = 5.0
 FRAME = int(RATE * HOP / 1000)
 GUIDE_SEED = 414
+CONNECTED_GUIDE_SPEED = .73
 SHORT_INFINITIVE = re.compile(r"\bto[ \t]+(be|do|go|get|let|put|run|say|see|set|sit|try|use)\b", re.I)
 
 
@@ -56,6 +57,11 @@ def speech_guides(text, style, models, speed, language):
         signal, _ = engine.synthesize(text, voice_style=voice, lang=language, speed=speed)
         return [librosa.resample(np.asarray(signal).ravel(), orig_sr=engine.sample_rate, target_sr=RATE)]
 
+    np.random.seed(GUIDE_SEED)
+    signal, _ = engine.synthesize(text, voice_style=voice, lang=language,
+                                  speed=min(speed, CONNECTED_GUIDE_SPEED))
+    connected = librosa.resample(np.asarray(signal).ravel().astype(np.float64),
+                                 orig_sr=engine.sample_rate, target_sr=RATE)
     cache = {}
     guides = []
     for parts in (separate, paired):
@@ -74,6 +80,7 @@ def speech_guides(text, style, models, speed, language):
                 cache[part] = np.pad(wave[start:stop], (0, round(.027 * RATE)))
             chunks.append(cache[part])
         guides.append(np.concatenate(chunks))
+    guides.append(connected)
     return guides
 
 
@@ -243,6 +250,17 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
     guides = speech_guides(text, style, asset_dir / "supertonic", speed, language)
     colors = convert_timbres(guides, reference, asset_dir / "openvoice-model" / "converter")
     outputs = [output_file, output_file.with_stem(output_file.stem + "-paired")]
+    waveform_outputs = [path.with_stem(path.stem + "-wave") for path in outputs]
+    waveform_outputs.append(output_file.with_stem(output_file.stem + "-connected"))
+    if len(guides) > 1:
+        for index, (color, path) in enumerate(zip(colors, waveform_outputs)):
+            try:
+                waveform = waveform_melody(color, original_pitch, len(reference), pyworld,
+                                           preserve_consonants=index == 0)
+                if waveform is not None:
+                    sf.write(path, waveform, RATE, subtype="FLOAT")
+            except (ImportError, RuntimeError, ValueError) as exc:
+                print(f"보컬 파형 합성 실패: {exc}", file=sys.stderr, flush=True)
     weight = .75 if language == "en" else .50
     for guide, color, path in zip(guides, colors, outputs):
         speech = analyze_guide(guide, pyworld)
@@ -250,14 +268,6 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
         clear_frames = pronunciation_frames(speech, timbre, weight) if np.any(speech[0] > 0) else timbre
         result = follow_melody(clear_frames, original_pitch, len(reference), pyworld)
         sf.write(path, result, RATE, subtype="FLOAT")
-        if len(guides) == 2:
-            try:
-                waveform = waveform_melody(color, original_pitch, len(reference), pyworld,
-                                           preserve_consonants=path == output_file)
-                if waveform is not None:
-                    sf.write(path.with_stem(path.stem + "-wave"), waveform, RATE, subtype="FLOAT")
-            except (ImportError, RuntimeError, ValueError) as exc:
-                print(f"보컬 파형 합성 실패: {exc}", file=sys.stderr, flush=True)
         if len(guides) == 1 and clear_frames is not timbre and np.any(timbre[0] > 0):
             standard = follow_melody(timbre, original_pitch, len(reference), pyworld)
             sf.write(path.with_stem(path.stem + "-standard"), standard, RATE, subtype="FLOAT")

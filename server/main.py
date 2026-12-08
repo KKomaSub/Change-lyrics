@@ -157,6 +157,19 @@ def balance_guided_vocals(vocal, backing):
     presence = sosfiltfilt(presence_filter, balanced, axis=0).astype(balanced.dtype)
     return balanced + presence * (10 ** (2 / 20) - 1)
 
+def limit_guide_transients(vocal, reference):
+    ceiling = max(1e-5, float(np.max(np.abs(reference))))
+    peaks = np.max(np.abs(vocal), axis=1)
+    if np.max(peaks) <= ceiling:
+        return vocal
+
+    from scipy.ndimage import gaussian_filter1d, maximum_filter1d
+
+    envelope = maximum_filter1d(peaks, size=round(.006 * SR), mode='nearest')
+    gain = ceiling / np.maximum(envelope, ceiling)
+    ramp = gaussian_filter1d(gain, sigma=.002 * SR, mode='nearest')
+    return vocal * np.minimum(gain, ramp)[:, None]
+
 def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     left, right = start, end
     lines = [new_text]
@@ -222,6 +235,8 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
         candidate = prepare_vocals(path, work_dir, original, match_reference_level=True)
         if candidate is None:
             continue
+        if path.stem.endswith('-connected'):
+            candidate = limit_guide_transients(candidate, original)
         mixed = mix_edited_segment(original_mix, balance_guided_vocals(candidate, backing), backing)
         score = score_vocals(mixed, work_dir, wanted, original_text, 'en')
         if score == 1.0:
@@ -250,7 +265,8 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
         return None
     paired = output.with_stem(output.stem + '-paired')
     if paired.is_file() and backing is not None:
-        waveform_paths = [p.with_stem(p.stem + '-wave') for p in (output, paired)]
+        waveform_paths = [output.with_stem(output.stem + '-connected')]
+        waveform_paths.extend(p.with_stem(p.stem + '-wave') for p in (output, paired))
         existing = [p for p in waveform_paths if p.is_file()]
         return choose_english_guide((*existing, output, paired), work_dir, original, backing,
                                     wanted, original_text, original_mix)
