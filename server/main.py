@@ -349,6 +349,9 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
         return None, '원곡 가수 음색 유사도 확인 실패'
     from singer_reference import FinalVoiceCheck
     voice_check = FinalVoiceCheck(SINGER_MODELS, reference, guide, SR)
+    if 'spectral-diction.wav' in takes:
+        takes.remove('spectral-diction.wav')
+        takes.insert(0, 'spectral-diction.wav')
     for name in takes:
         candidate = prepare_vocals(work / name, work, reference, match_reference_level=True)
         if candidate is None:
@@ -361,14 +364,18 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
             forward = 10 ** (2.5 / 20)
             levels.extend([candidate * forward, balance_guided_vocals(candidate, backing) * forward])
         for take in levels:
-            if not voice_check.improves(take):
-                continue
-            mixed = mix_edited_segment(original_mix, take, backing)
-            gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
-            if not exported_line_matches(mixed, gain, work, wanted, language):
-                continue
-            if take is candidate or score_vocals(take, work, wanted, original_text, language) == 1.0:
-                return take, None
+            reference_level = active_level(reference, SR)
+            contour = reference * (active_level(take, SR) / max(reference_level, 1e-5))
+            phrased = follow_vocal_dynamics(take, contour)
+            for version in (phrased, take):
+                if not voice_check.improves(version):
+                    continue
+                mixed = mix_edited_segment(original_mix, version, backing)
+                gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
+                if not exported_line_matches(mixed, gain, work, wanted, language):
+                    continue
+                if version is candidate or score_vocals(version, work, wanted, original_text, language) == 1.0:
+                    return version, None
     return None, '가수 음색 변환 후 수정 가사 확인 실패'
 
 def verified_ace_vocals(editor, vocal, segments, index, start, end,

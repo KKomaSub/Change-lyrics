@@ -206,6 +206,19 @@ class Pipeline(unittest.TestCase):
                 main.render_worker(folder, ['new lyrics'])
                 self.assertEqual(main.state(folder)['converted_segments'], [1])
 
+    def test_diction_shaping_does_not_layer_the_guide_pitch(self):
+        from convert_singer import spectral_diction
+
+        rate = main.SR
+        time = np.arange(rate) / rate
+        converted = (.14 * np.sin(2 * np.pi * 440 * time))[:, None].astype('float32')
+        guide = (.14 * np.sin(2 * np.pi * 1460 * time))[:, None].astype('float32')
+        shaped = spectral_diction(converted, guide, rate)
+        self.assertEqual(shaped.shape, converted.shape)
+        spectrum = np.abs(np.fft.rfft(shaped[:, 0] * np.hanning(rate)))
+        self.assertEqual(np.argmax(spectrum), 440)
+        self.assertLess(spectrum[1460], spectrum[440] * .01)
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

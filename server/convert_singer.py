@@ -98,6 +98,28 @@ def unclear_word_span(work, length, rate):
     return mask[:, None]
 
 
+def spectral_diction(signal, guide, rate):
+    """Transfer upper-band detail while keeping the converted voice's phase."""
+    import numpy as np
+    from scipy.ndimage import gaussian_filter
+    from scipy.signal import istft, stft
+
+    # Equalize spectral envelopes without summing two differently pitched
+    # waveforms during vowels. Smooth over neighboring bins and frames to
+    # avoid boosting individual harmonics and gaps in the model's spectrum.
+    window = min(2048, len(signal))
+    overlap = window * 3 // 4
+    frequencies, _, converted = stft(signal[:, 0], fs=rate, nperseg=window, noverlap=overlap)
+    _, _, articulation = stft(guide.mean(axis=1), fs=rate, nperseg=window, noverlap=overlap)
+    converted_power = gaussian_filter(abs(converted) ** 2, (3, 1.3))
+    guide_power = gaussian_filter(abs(articulation) ** 2, (3, 1.3))
+    ratio = .5 * np.log((guide_power + 1e-8) / (converted_power + 1e-8))
+    band = (1 - np.exp(-(frequencies / 800) ** 4)) * np.exp(-(frequencies / 11000) ** 3)
+    shaped = converted * np.exp(band[:, None] * np.clip(ratio, -1.8, 1.8))
+    _, audio = istft(shaped, fs=rate, nperseg=window, noverlap=overlap)
+    return audio[:len(signal), None].astype('float32')
+
+
 def vocal_takes(signal, guide, rate, work):
     from scipy.signal import butter, sosfiltfilt
     from synthesis import active_level
@@ -106,6 +128,7 @@ def vocal_takes(signal, guide, rate, work):
     guide = guide * (active_level(signal, rate) / max(active_level(guide, rate), 1e-8))
     # Keep the new singer's lower harmonics. Restore diction from the timed
     # guide only in upper bands, with extra emphasis on any mistranscribed words.
+    yield "spectral-diction.wav", spectral_diction(signal, guide, rate)
     span = unclear_word_span(work, len(guide), rate)
     if span is not None:
         high = butter(3, 700, btype="highpass", fs=rate, output="sos")
