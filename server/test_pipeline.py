@@ -7,6 +7,7 @@ os.environ['LYRIC_KEY']='smoke-test'
 os.environ['LYRIC_DATA']=tempfile.mkdtemp(prefix='lyric-test-')
 import main
 from korean_guide import english_parts
+from rhythm import snap_onsets
 
 class Pipeline(unittest.TestCase):
     def test_mix_untouched_and_delete(self):
@@ -74,7 +75,8 @@ class Pipeline(unittest.TestCase):
 
             def run_guide(*args, **kwargs):
                 if Path(args[1]).name == 'korean_guide.py':
-                    self.assertEqual(args[-1], 'en')
+                    self.assertEqual(args[-2], 'en')
+                    self.assertEqual(args[-1].read_text(), segments[0]['text'])
                     self.assertEqual(args[4].read_text(), wanted)
                     sf.write(args[3], vocal, main.SR, subtype='FLOAT')
                     sf.write(args[3].with_stem('guide-standard'), -vocal, main.SR, subtype='FLOAT')
@@ -173,6 +175,13 @@ class Pipeline(unittest.TestCase):
         limited = main.limit_guide_transients(vocal, reference)
         self.assertLessEqual(np.max(np.abs(limited)), np.max(np.abs(reference)))
         np.testing.assert_allclose(limited[8000:], reference[8000:], rtol=0, atol=1e-12)
+
+    def test_vocal_rhythm_uses_ordered_distinct_onsets(self):
+        rough = np.array([.45, .9, 1.42])
+        peaks = np.array([.48, .59, 1.14, 1.285, 1.73, 1.875])
+        salience = np.array([.11, .75, .94, .14, .73, .13])
+        np.testing.assert_array_equal(snap_onsets(rough, peaks, salience), [.59, 1.14, 1.73])
+        self.assertIsNone(snap_onsets(rough, peaks[:2], salience[:2]))
 
     def test_retries_unintelligible_edit_and_preserves_original_if_it_still_fails(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:

@@ -5,7 +5,7 @@ python="$1"
 assets="$2"
 openvoice_ref=74a1d147b17a8c3092dd5430504bd83ef6c7eb23
 
-dependencies="$("$python" -c 'import sys; print(sys.prefix)')/.lyric-guide-v2"
+dependencies="$("$python" -c 'import sys; print(sys.prefix)')/.lyric-guide-v3"
 if [[ ! -f "$dependencies" ]]; then
     "$python" -m pip install -r server/requirements.txt -r server/requirements-guide.txt
     touch "$dependencies"

@@ -235,7 +235,7 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
         candidate = prepare_vocals(path, work_dir, original, match_reference_level=True)
         if candidate is None:
             continue
-        if path.stem.endswith('-connected'):
+        if path.stem.endswith(('-rhythm', '-connected')):
             candidate = limit_guide_transients(candidate, original)
         mixed = mix_edited_segment(original_mix, balance_guided_vocals(candidate, backing), backing)
         score = score_vocals(mixed, work_dir, wanted, original_text, 'en')
@@ -257,15 +257,18 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
+    original_file = work_dir / 'original-lyrics.txt'
+    original_file.write_text(original_text, encoding='utf-8')
     try:
         run(sys.executable, Path(__file__).with_name('korean_guide.py'),
-            source, output, text, GUIDE_MODELS, language)
+            source, output, text, GUIDE_MODELS, language, original_file)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'발음 보정 실패 ({language}): {type(exc).__name__}', file=sys.stderr, flush=True)
         return None
     paired = output.with_stem(output.stem + '-paired')
     if paired.is_file() and backing is not None:
-        waveform_paths = [output.with_stem(output.stem + '-connected')]
+        waveform_paths = [output.with_stem(output.stem + '-rhythm'),
+                          output.with_stem(output.stem + '-connected')]
         waveform_paths.extend(p.with_stem(p.stem + '-wave') for p in (output, paired))
         existing = [p for p in waveform_paths if p.is_file()]
         return choose_english_guide((*existing, output, paired), work_dir, original, backing,

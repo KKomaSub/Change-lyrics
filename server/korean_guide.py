@@ -156,16 +156,22 @@ def melody_span(original_pitch):
     return notes, max(0, int(notes[0]) - 8), min(len(original_pitch), int(notes[-1]) + 17)
 
 
-def waveform_melody(guide, original_pitch, length, world, preserve_consonants):
+def trim_waveform_guide(guide):
+    active = np.flatnonzero(abs(guide) > max(np.max(abs(guide)) * .012, 1e-6))
+    if len(active):
+        return np.ascontiguousarray(guide[max(0, active[0] - 5 * FRAME):active[-1] + 10 * FRAME],
+                                    dtype=np.float64)
+    return None
+
+
+def waveform_melody(guide, original_pitch, length, world, preserve_consonants, anchors=None):
     from parselmouth import Sound
     from parselmouth.praat import call
     from scipy.ndimage import binary_closing, gaussian_filter1d
 
-    active = np.flatnonzero(abs(guide) > max(np.max(abs(guide)) * .012, 1e-6))
-    if not len(active):
+    guide = trim_waveform_guide(guide)
+    if guide is None:
         return None
-    guide = np.ascontiguousarray(guide[max(0, active[0] - 5 * FRAME):active[-1] + 10 * FRAME],
-                                  dtype=np.float64)
     manipulation = call(Sound(guide, RATE), "To Manipulation", .01, 65., 850.)
     pitch = call(manipulation, "Extract pitch tier")
     if not call(pitch, "Get number of points"):
@@ -189,6 +195,21 @@ def waveform_melody(guide, original_pitch, length, world, preserve_consonants):
     # Express the reference melody in the guide's clock before PSOLA stretches it.
     steps = np.diff(source_time) * (stretch[1:] + stretch[:-1]) / 2
     new_time = np.r_[0., np.cumsum(steps)]
+    if anchors is not None:
+        from scipy.interpolate import PchipInterpolator
+
+        guide_onsets, song_onsets = anchors
+        source = np.r_[0., guide_onsets, source_time[-1]]
+        destination = np.r_[0., song_onsets - start * frame_duration, target]
+        gaps = np.diff(source)
+        lengths = np.diff(destination)
+        if np.any(gaps < .035) or np.any(lengths < .10):
+            return None
+        local_rates = lengths / gaps
+        if np.any(local_rates < .3) or np.any(local_rates > 9):
+            return None
+        new_time = PchipInterpolator(source, destination)(source_time)
+        stretch = np.maximum(.25, np.gradient(new_time, source_time))
     target_pitch = np.interp(start + new_time / frame_duration, notes, original_pitch[notes])
     call(pitch, "Remove points between", 0, source_time[-1])
     for time, frequency, factor in zip(source_time, target_pitch, stretch):
@@ -236,7 +257,7 @@ def follow_melody(analysis, original_pitch, length, world):
     return result
 
 
-def generate(reference_file, output_file, text, asset_dir, speed=1.05, language="ko"):
+def generate(reference_file, output_file, text, asset_dir, speed=1.05, language="ko", original_text=""):
     import librosa
     import pyworld
 
@@ -253,6 +274,21 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
     waveform_outputs = [path.with_stem(path.stem + "-wave") for path in outputs]
     waveform_outputs.append(output_file.with_stem(output_file.stem + "-connected"))
     if len(guides) > 1:
+        if original_text:
+            from rhythm import rhythm_anchors
+
+            try:
+                spoken_guide = trim_waveform_guide(colors[-1])
+                anchors = (rhythm_anchors(reference, spoken_guide, original_text, text, RATE, FRAME)
+                           if spoken_guide is not None else None)
+                if anchors is not None:
+                    waveform = waveform_melody(colors[-1], original_pitch, len(reference), pyworld,
+                                               preserve_consonants=False, anchors=anchors)
+                    if waveform is not None:
+                        path = output_file.with_stem(output_file.stem + "-rhythm")
+                        sf.write(path, waveform, RATE, subtype="FLOAT")
+            except (ImportError, RuntimeError, ValueError) as exc:
+                print(f"원곡 박자 분석 실패: {exc}", file=sys.stderr, flush=True)
         for index, (color, path) in enumerate(zip(colors, waveform_outputs)):
             try:
                 waveform = waveform_melody(color, original_pitch, len(reference), pyworld,
@@ -276,4 +312,6 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
 if __name__ == "__main__":
     reference, output, text_file, assets = map(Path, sys.argv[1:5])
     sys.path.insert(0, str(assets / "openvoice-src"))
-    generate(reference, output, text_file.read_text(encoding="utf-8"), assets, language=sys.argv[5])
+    original = Path(sys.argv[6]).read_text(encoding="utf-8") if len(sys.argv) > 6 else ""
+    generate(reference, output, text_file.read_text(encoding="utf-8"), assets, language=sys.argv[5],
+             original_text=original)
