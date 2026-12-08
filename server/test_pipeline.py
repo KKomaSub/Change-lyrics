@@ -183,6 +183,27 @@ class Pipeline(unittest.TestCase):
         np.testing.assert_array_equal(snap_onsets(rough, peaks, salience), [.59, 1.14, 1.73])
         self.assertIsNone(snap_onsets(rough, peaks[:2], salience[:2]))
 
+    def test_recorded_vowels_preserve_stereo_length_and_skip_unrelated_notes(self):
+        try:
+            import pyworld
+        except ImportError:
+            self.skipTest("optional vocal guide dependencies")
+        from korean_guide import RATE, f0_track
+        from singer import singer_vowels
+
+        # Cross a block boundary and finish on a partial analysis frame.
+        t = np.arange(6 * RATE + 5003) / RATE
+        phase = 2 * np.pi * 220 * t
+        reference = np.column_stack([.12 * np.sin(phase + shift) + .07 * np.sin(2 * phase + shift)
+                                     for shift in (0, .25)])
+        pitch = f0_track(np.ascontiguousarray(reference.mean(axis=1)), pyworld)
+        guide = .07 * np.sin(phase) + .09 * np.sin(3 * phase)
+        rendered = singer_vowels(guide, reference, pitch, pyworld)
+        self.assertEqual(rendered.shape, reference.shape)
+        self.assertTrue(np.all(np.isfinite(rendered)))
+        self.assertGreater(np.max(abs(rendered[:, 0] - rendered[:, 1])), .001)
+        self.assertIsNone(singer_vowels(guide, reference, pitch * 2, pyworld))
+
     def test_consonants_stay_short_between_fixed_word_anchors(self):
         seconds = np.linspace(0, .4, 81)
         voiced = ((seconds > .05) & (seconds < .17)) | ((seconds > .24) & (seconds < .36))

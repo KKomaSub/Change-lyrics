@@ -268,7 +268,9 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
     import pyworld
 
     np.random.seed(GUIDE_SEED)
-    reference, _ = librosa.load(reference_file, sr=RATE, mono=True, dtype=np.float64)
+    channels, _ = librosa.load(reference_file, sr=RATE, mono=False, dtype=np.float64)
+    channels = np.atleast_2d(channels).T
+    reference = np.ascontiguousarray(channels.mean(axis=1))
     original_pitch = f0_track(reference, pyworld)
     notes = original_pitch[original_pitch > 0]
     if len(notes) < 16:
@@ -279,6 +281,7 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
     outputs = [output_file, output_file.with_stem(output_file.stem + "-paired")]
     waveform_outputs = [path.with_stem(path.stem + "-wave") for path in outputs]
     waveform_outputs.append(output_file.with_stem(output_file.stem + "-connected"))
+    timed_guide = None
     if len(guides) > 1:
         if original_text:
             from rhythm import rhythm_anchors
@@ -292,6 +295,7 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
                                                    preserve_consonants=False, anchors=anchors,
                                                    articulate_words=True)
                     if articulated is not None:
+                        timed_guide = articulated
                         path = output_file.with_stem(output_file.stem + "-rhythm-clear")
                         sf.write(path, articulated, RATE, subtype="FLOAT")
                     waveform = waveform_melody(colors[-1], original_pitch, len(reference), pyworld,
@@ -306,6 +310,8 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
                 waveform = waveform_melody(color, original_pitch, len(reference), pyworld,
                                            preserve_consonants=index == 0)
                 if waveform is not None:
+                    if index == len(colors) - 1 and timed_guide is None:
+                        timed_guide = waveform
                     sf.write(path, waveform, RATE, subtype="FLOAT")
             except (ImportError, RuntimeError, ValueError) as exc:
                 print(f"보컬 파형 합성 실패: {exc}", file=sys.stderr, flush=True)
@@ -316,9 +322,22 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
         clear_frames = pronunciation_frames(speech, timbre, weight) if np.any(speech[0] > 0) else timbre
         result = follow_melody(clear_frames, original_pitch, len(reference), pyworld)
         sf.write(path, result, RATE, subtype="FLOAT")
+        if timed_guide is None:
+            timed_guide = result
         if len(guides) == 1 and clear_frames is not timbre and np.any(timbre[0] > 0):
             standard = follow_melody(timbre, original_pitch, len(reference), pyworld)
             sf.write(path.with_stem(path.stem + "-standard"), standard, RATE, subtype="FLOAT")
+
+    if timed_guide is not None:
+        from singer import singer_vowels
+
+        try:
+            recorded = singer_vowels(timed_guide, channels, original_pitch, pyworld)
+        except (RuntimeError, ValueError, FloatingPointError) as exc:
+            print(f"원곡 음색 분석 실패: {exc}", file=sys.stderr, flush=True)
+            return
+        if recorded is not None:
+            sf.write(output_file.with_stem(output_file.stem + "-singer"), recorded, RATE, subtype="FLOAT")
 
 
 if __name__ == "__main__":
