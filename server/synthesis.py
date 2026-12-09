@@ -74,14 +74,14 @@ def load_transcriber(device):
     )
 
 
-def recognize_candidate(path, language, device):
+def recognize_candidate(path, language, device, *, expected=None):
     # The verifier process releases its model and buffers before the next
     # synthesis attempt starts.
     transcript = path.with_suffix(".txt")
-    subprocess.run([
-        sys.executable, str(Path(__file__).resolve()), str(path), language or "", device,
-        str(transcript),
-    ], check=True, stdin=subprocess.DEVNULL, timeout=900)
+    command = [sys.executable, str(Path(__file__).resolve()), str(path), language or "", device, str(transcript)]
+    if expected:
+        command.append(expected)
+    subprocess.run(command, check=True, stdin=subprocess.DEVNULL, timeout=900)
     return transcript.read_text(encoding="utf-8")
 
 
@@ -134,9 +134,34 @@ def edit_vocals(editor, reference, work_dir, lyrics, language, *,
     return output
 
 
+def sung_transcript(recognizer, audio_file, language, expected=None):
+    def decode(audio):
+        heard, _ = recognizer.transcribe(audio, language=language or None, beam_size=5,
+                                         vad_filter=False, condition_on_previous_text=False)
+        return "".join(part.text for part in heard)
+
+    original = decode(audio_file)
+    if not expected or comparable_lyrics(original) == comparable_lyrics(expected):
+        return original
+    from faster_whisper.audio import decode_audio
+
+    rate = recognizer.feature_extractor.sampling_rate
+    audio = decode_audio(audio_file, sampling_rate=rate)
+    peak = float(np.max(np.abs(audio), initial=0.0))
+    if peak <= 1e-5:
+        return original
+    # These views use the same sound and add no words. Padding gives the
+    # recognizer room for consonants at the cut boundaries.
+    leveled = audio * (.84 / peak)
+    for leading, trailing in ((.15, .18), (.35, .35)):
+        retry = decode(np.pad(leveled, (round(leading * rate), round(trailing * rate))))
+        if comparable_lyrics(retry) == comparable_lyrics(expected):
+            return retry
+    return original
+
+
 if __name__ == "__main__":
-    audio_file, language, device, text_file = sys.argv[1:]
+    audio_file, language, device, text_file, *expected = sys.argv[1:]
     recognizer = load_transcriber(device)
-    heard, _ = recognizer.transcribe(audio_file, language=language or None, beam_size=5,
-                                     vad_filter=False, condition_on_previous_text=False)
-    Path(text_file).write_text("".join(part.text for part in heard), encoding="utf-8")
+    transcript = sung_transcript(recognizer, audio_file, language, expected[0] if expected else None)
+    Path(text_file).write_text(transcript, encoding="utf-8")

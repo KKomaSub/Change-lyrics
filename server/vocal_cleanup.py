@@ -74,3 +74,39 @@ def clear_vowels(vocal, guide, reference, rate):
     rejection *= (1 - np.exp(-(hz / 290) ** 4)) * np.exp(-(hz / 6400) ** 3)
     _, audio = istft(spectrum * (1 - .72 * rejection * wet), fs=rate, nperseg=window, noverlap=overlap)
     return audio.T[:len(vocal)].astype(vocal.dtype)
+
+def match_vowel_color(vocal, guide, reference, rate):
+    """Match broad vowel resonance to the original singer's recording."""
+    if len(vocal) < rate // 2:
+        return vocal
+    window = min(round(4096 * rate / 44100), len(vocal))
+    overlap = window * 3 // 4
+    frequencies, times, spectrum = stft(vocal.T, fs=rate, nperseg=window, noverlap=overlap)
+    pitch, ticks = fundamental(vocal, rate)
+    original_pitch, _ = fundamental(reference, rate)
+    guide_pitch, _ = fundamental(guide, rate)
+    interval = np.maximum(pitch, 1) / np.maximum(original_pitch, 1)
+    voiced = (pitch > 65) & (original_pitch > 65) & (guide_pitch > 65)
+    voiced &= abs(np.log2(interval)) < .22
+    wet = np.interp(times, ticks, np.clip(1.65 * gaussian_filter1d(voiced.astype(float), 2) - .65, 0, 1))
+    stable = wet > .75
+    if np.count_nonzero(stable) < 5:
+        return vocal
+
+    _, _, recorded = stft(reference.T, fs=rate, nperseg=window, noverlap=overlap)
+    width = 150 * window / rate
+
+    def level(audio):
+        power = np.mean(abs(audio[:, :, stable]) ** 2, axis=0)
+        return gaussian_filter1d(.5 * np.log(power + 1e-8), width, axis=0)
+
+    tilt = np.median(level(recorded) - level(spectrum), axis=1)
+    body = (frequencies >= 250) & (frequencies <= 1000)
+    tilt -= tilt[body].mean()
+    band = (1 - np.exp(-(frequencies / 280) ** 4)) * np.exp(-(frequencies / 7600) ** 4)
+    # Avoid boosting the noisy edge of a vowel as its tone is brought closer.
+    gain = np.exp(np.clip(tilt, -.55, .10) * band)
+    shaped = spectrum * (1 + wet[None, :] * (gain[:, None] - 1))
+    _, audio = istft(shaped, fs=rate, nperseg=window, noverlap=overlap)
+    matched = audio.T[:len(vocal)].astype(vocal.dtype)
+    return smooth_vowel_cycles(matched, guide, reference, rate)

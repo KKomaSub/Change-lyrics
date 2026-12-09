@@ -9,7 +9,7 @@ import soundfile as sf
 
 from synthesis import (
     HANGUL, SynthesisFailure, active_level, comparable_lyrics, edit_match_score,
-    edit_vocals, find_editor, load_transcriber, lyric_language, recognize_candidate,
+    edit_vocals, find_editor, load_transcriber, lyric_language, recognize_candidate, sung_transcript,
 )
 
 ROOT=Path(os.environ.get('LYRIC_DATA','jobs')).resolve(); ROOT.mkdir(parents=True,exist_ok=True)
@@ -226,13 +226,16 @@ def prepare_vocals(output, work_dir, original, offset=0, *, match_reference_leve
         gain = min(gain, 1.8, .98 / np.max(np.abs(candidate)))
     return fit(candidate * gain, len(original))
 
-def score_vocals(candidate, work_dir, wanted, original_text, language):
+def score_vocals(candidate, work_dir, wanted, original_text, language, *, recognizer=None):
     candidate_path = work_dir / 'candidate.wav'
     peak = np.max(np.abs(candidate))
     if peak > 1:
         candidate = candidate * (.98 / peak)
     sf.write(candidate_path, candidate, SR, subtype='FLOAT')
-    heard_text = recognize_candidate(candidate_path, language, DEVICE)
+    if recognizer is None:
+        heard_text = recognize_candidate(candidate_path, language, DEVICE)
+    else:
+        heard_text = sung_transcript(recognizer, str(candidate_path), language, wanted)
     return edit_match_score(heard_text, wanted, original_text)
 
 def checked_vocals(output, work_dir, original, wanted, original_text, language, offset=0):
@@ -275,7 +278,7 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
     return None
 
 def guided_vocals(original, wanted, original_text, language, work_dir, backing=None, original_mix=None,
-                   *, on_singer=None, on_continuous=None):
+                   *, on_singer=None, on_continuous=None, on_recorded=None):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
@@ -298,6 +301,8 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
         recorded = prepare_vocals(singer, work_dir, original, match_reference_level=True)
         if recorded is not None:
             recorded = limit_guide_transients(follow_vocal_dynamics(recorded, original), original)
+            if on_recorded is not None:
+                on_recorded(recorded)
             checks = [recorded]
             if backing is not None and active_level(backing, SR) > 1e-5:
                 source_mix = original_mix if original_mix is not None else original + backing
@@ -327,10 +332,13 @@ def wav_gain(peak):
     return .98 / peak if peak > 1 else 1.0
 
 
-def exported_line_matches(mixed, gain, work, wanted, language):
+def exported_line_matches(mixed, gain, work, wanted, language, *, recognizer=None):
     path = work / 'export-check.wav'
     sf.write(path, mixed * gain, SR, subtype='PCM_16')
-    heard = recognize_candidate(path, language, DEVICE)
+    if recognizer is None:
+        heard = recognize_candidate(path, language, DEVICE, expected=wanted)
+    else:
+        heard = sung_transcript(recognizer, str(path), language, wanted)
     return comparable_lyrics(heard) == comparable_lyrics(wanted)
 
 
@@ -353,7 +361,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     if not takes:
         return None, '원곡 가수 음색 유사도 확인 실패'
     from singer_reference import FinalVoiceCheck
-    from vocal_cleanup import clear_vowels, smooth_vowel_cycles
+    from vocal_cleanup import clear_vowels, match_vowel_color, smooth_vowel_cycles
 
     boundaries_path = work / 'singer-boundaries.json'
     boundaries = json.loads(boundaries_path.read_text()) if boundaries_path.is_file() else []
@@ -365,35 +373,68 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     if 'spectral-diction.wav' in takes:
         takes.remove('spectral-diction.wav')
         takes.insert(0, 'spectral-diction.wav')
+    matched_voice = False
+    matched_solo = False
+    recognizer = None
     for name in takes:
         candidate = prepare_vocals(work / name, work, reference, match_reference_level=True)
         if candidate is None:
             continue
         candidate = limit_guide_transients(candidate, reference)
-        if score_vocals(candidate, work, wanted, original_text, language) != 1.0:
-            continue
         levels = [candidate]
         if active_level(backing, SR) > 1e-5:
             forward = 10 ** (2.5 / 20)
-            levels.extend([candidate * forward, balance_guided_vocals(candidate, backing) * forward])
+            balanced = balance_guided_vocals(candidate, backing)
+            levels.extend([candidate * forward, balanced * forward, balanced * 10 ** (4 / 20)])
         for take in levels:
             # Keep the smoothing windows within their original singer's turn.
             periodic = np.concatenate([smooth_vowel_cycles(take[part], guide[part], reference[part], SR)
                                        for part in regions])
+            colored = np.concatenate([match_vowel_color(periodic[part], guide[part], reference[part], SR)
+                                      for part in regions])
             cleaned = clear_vowels(take, guide, reference, SR)
             reference_level = active_level(reference, SR)
             contour = reference * (active_level(take, SR) / max(reference_level, 1e-5))
             phrased = follow_vocal_dynamics(take, contour)
-            for version in (periodic, cleaned, phrased, take):
+            for version in (colored, periodic, cleaned, phrased, take):
                 if not all(check.improves(version[part], others) for part, check, others in checks):
                     continue
+                matched_voice = True
+                if recognizer is None:
+                    recognizer = load_transcriber(DEVICE)
+                if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
+                    continue
+                matched_solo = True
                 mixed = mix_edited_segment(original_mix, version, backing)
                 gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
-                if not exported_line_matches(mixed, gain, work, wanted, language):
+                if not exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
                     continue
-                if version is candidate or score_vocals(version, work, wanted, original_text, language) == 1.0:
-                    return version, None
-    return None, '가수 음색 변환 후 수정 가사 확인 실패'
+                return version, None
+    if not matched_voice:
+        return None, '원곡 가수 음색 확인 실패'
+    if not matched_solo:
+        return None, '변환된 보컬에서 수정 가사 확인 실패'
+    return None, '반주와 합친 결과에서 수정 가사 확인 실패'
+
+def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted, original_text, language, song_peak):
+    from singer_reference import FinalVoiceCheck, singer_boundaries
+    from vocal_cleanup import match_vowel_color, smooth_vowel_cycles
+
+    voice = FinalVoiceCheck(SINGER_MODELS, reference, vocal, SR)
+    if singer_boundaries(reference, SR, voice.profiles):
+        return None
+    recognizer = load_transcriber(DEVICE)
+    smoothed = smooth_vowel_cycles(vocal, vocal, reference, SR)
+    colored = match_vowel_color(smoothed, vocal, reference, SR)
+    for version in (colored, smoothed, vocal):
+        if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
+            continue
+        mixed = mix_edited_segment(original_mix, version, backing)
+        gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
+        if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
+            return version
+    return None
+
 
 def verified_ace_vocals(editor, vocal, segments, index, start, end,
                         new_text, language, work_dir, failure_log, on_retry):
@@ -443,6 +484,7 @@ def render_worker(d,lyrics):
     guided_segments = []
     singer_segments = []
     converted_segments = []
+    recorded_fallback_segments = []
     export_checks = {}
     last_failure = None
     applied_lyrics = list(lyrics)
@@ -458,16 +500,20 @@ def render_worker(d,lyrics):
         used_guide = False
         used_singer = []
         continuous_guides = []
+        recorded_guides = []
         if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
                 replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing,
                                             edited[a:b], on_singer=lambda: used_singer.append(index + 1),
-                                            on_continuous=continuous_guides.append if SINGER_MODELS else None)
+                                            on_continuous=continuous_guides.append if SINGER_MODELS else None,
+                                            on_recorded=recorded_guides.append if SINGER_MODELS else None)
+            if replacement is None and recorded_guides:
+                replacement = recorded_guides[0]
             if replacement is not None:
                 replacement = balance_guided_vocals(replacement, backing)
                 used_guide = True
-        if replacement is None and new and editor is not None:
+        if replacement is None and not continuous_guides and new and editor is not None:
             def on_retry():
                 update(d, message=f'변경 구간 {i+1}/{len(changes)} 다시 합성 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
@@ -481,7 +527,7 @@ def render_worker(d,lyrics):
                 if failure:
                     last_failure = failure
                 continue
-        elif replacement is None and new:
+        elif replacement is None and not continuous_guides and new:
             with tempfile.TemporaryDirectory(dir=d) as td:
                 td=Path(td); ref=td/'ref.wav'; out=td/'out.wav'; decoded=td/'decoded.wav';sf.write(ref,old,SR,subtype='FLOAT')
                 run(PY,MODEL/'infer_api.py','--ref_audio',ref,'--melody_audio',ref,'--ref_text',seg['text'].replace('|',' '),'--target_text',new,'--output',out,cwd=MODEL)
@@ -492,24 +538,37 @@ def render_worker(d,lyrics):
                 if abs(ratio-1)>.015:
                     adjusted=td/'fit.wav';run('ffmpeg','-nostdin','-v','error','-y','-i',decoded,'-af',f'atempo={ratio:.8f}','-c:a','pcm_f32le',adjusted); replacement,_=sf.read(adjusted,dtype='float32',always_2d=True)
                 replacement=fit(replacement,n)
-        elif replacement is None:
+        elif not new:
             replacement=np.zeros_like(old)
         if SINGER_MODELS and new:
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 원곡 가수 음색으로 변환 중')
             song_peak = max(float(edited.max()), float(-edited.min()))
-            for guide in (*continuous_guides, replacement):
+            recorded = balance_guided_vocals(recorded_guides[0], backing) if recorded_guides else None
+            conversion_guides = [guide for guide in (*continuous_guides, replacement) if guide is not None]
+            for guide in conversion_guides:
                 with tempfile.TemporaryDirectory(dir=d) as td:
                     replacement, failure = convert_sung_line(
                         guide, vocal, a, b, backing, edited[a:b], new, seg['text'], language, Path(td),
                         song_peak=song_peak)
                 if replacement is not None:
                     break
+            if replacement is None and recorded is not None:
+                update(d, message=f'변경 구간 {i+1}/{len(changes)} 원곡 보컬 기반 후보 검사 중')
+                with tempfile.TemporaryDirectory(dir=d) as td:
+                    replacement = recover_recorded_vocal(
+                        recorded, old, backing, edited[a:b], Path(td), new, seg['text'], language, song_peak)
+                if replacement is not None:
+                    recorded_fallback_segments.append(index + 1)
+                    if not used_singer:
+                        used_singer.append(index + 1)
+                    used_guide = True
+            elif replacement is not None:
+                converted_segments.append(index + 1)
             if replacement is None:
                 failed_segments.append(index + 1)
                 applied_lyrics[index] = seg['text']
                 last_failure = failure
                 continue
-            converted_segments.append(index + 1)
         if used_guide:
             guided_segments.append(index + 1)
             singer_segments.extend(used_singer)
@@ -534,7 +593,7 @@ def render_worker(d,lyrics):
                 applied_lyrics[index] = segments[index]['text']
                 failed_segments.append(index + 1)
                 last_failure = '최종 WAV에서 수정 가사 확인 실패'
-                for successes in (converted_segments, guided_segments, singer_segments):
+                for successes in (converted_segments, guided_segments, singer_segments, recorded_fallback_segments):
                     if index + 1 in successes:
                         successes.remove(index + 1)
                 del export_checks[index]
@@ -556,14 +615,16 @@ def render_worker(d,lyrics):
         message += f' · 발음 보정 {len(guided_segments)}구간'
     if converted_segments:
         message += f' · 가수 음색 변환 {len(converted_segments)}구간'
-    elif singer_segments:
+    if recorded_fallback_segments:
+        message += f' · 원곡 보컬 기반 복구 {len(recorded_fallback_segments)}구간'
+    elif singer_segments and not converted_segments:
         message += f' · 원곡 음색 반영 {len(singer_segments)}구간'
     if peak_gain < 1:
         message += f' (클리핑 방지를 위해 볼륨 {20 * np.log10(peak_gain):.1f} dB 조정)'
     update(d, state='done', progress=100, message=message, edited_lyrics=lyrics,
            applied_lyrics=applied_lyrics, failed_segments=failed_segments,
            guided_segments=guided_segments, singer_segments=singer_segments,
-           converted_segments=converted_segments)
+           converted_segments=converted_segments, recorded_fallback_segments=recorded_fallback_segments)
 
 @app.get('/jobs/{id}/result',dependencies=[Depends(auth)])
 def result(id:str):

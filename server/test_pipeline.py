@@ -260,6 +260,48 @@ class Pipeline(unittest.TestCase):
         self.assertLess(spectrum[150], before[150] * .35)
         np.testing.assert_array_equal(result[int(rate * .75):], voice[int(rate * .75):])
 
+    def test_sung_verifier_retries_the_same_audio_without_supplying_lyrics(self):
+        from synthesis import sung_transcript
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        verifier = Mock()
+        verifier.feature_extractor.sampling_rate = 16000
+        verifier.transcribe.side_effect = [
+            ([SimpleNamespace(text="I want to do homework.")], None),
+            ([SimpleNamespace(text="I don't want to do homework.")], None),
+        ]
+        with patch('faster_whisper.audio.decode_audio', return_value=np.full(4800, .08, dtype='float32')):
+            heard = sung_transcript(verifier, 'actual.wav', 'en', "I don't want to do homework")
+        self.assertEqual(heard, "I don't want to do homework.")
+        retry = verifier.transcribe.call_args
+        self.assertGreater(retry.args[0].size, 4800)
+        self.assertNotIn('initial_prompt', retry.kwargs)
+        self.assertNotIn('hotwords', retry.kwargs)
+
+    def test_singer_failure_can_use_a_verified_recorded_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            vocal = np.full((main.SR, 2), .1, dtype='float32')
+            for name, audio in [('original', vocal), ('vocals', vocal), ('instrumental', vocal * 0)]:
+                sf.write(folder / (name + '.wav'), audio, main.SR, subtype='FLOAT')
+            main.update(folder, mode='mix', state='ready', language='ko',
+                        segments=[{'start': 0, 'end': 1, 'text': '원곡'}])
+
+            def provide_recorded(*args, on_recorded, **kwargs):
+                on_recorded(vocal * .8)
+                return vocal * .6
+
+            with patch.object(main, 'GUIDE_MODELS', 'ready'), patch.object(main, 'SINGER_MODELS', 'ready'), \
+                    patch.object(main, 'guided_vocals', side_effect=provide_recorded), \
+                    patch.object(main, 'convert_sung_line', return_value=(None, '가사 검사 실패')), \
+                    patch.object(main, 'recover_recorded_vocal', return_value=-vocal) as recover:
+                main.render_worker(folder, ['new lyrics'])
+            recover.assert_called_once()
+            self.assertEqual(main.state(folder)['applied_lyrics'], ['new lyrics'])
+            self.assertEqual(main.state(folder)['recorded_fallback_segments'], [1])
+            self.assertEqual(main.state(folder)['converted_segments'], [])
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
