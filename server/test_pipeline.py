@@ -333,6 +333,22 @@ class Pipeline(unittest.TestCase):
         self.assertLess(np.max(np.abs(result[point:point + 9] - clean[point:point + 9])), .08)
         np.testing.assert_array_equal(result[int(rate * .75):], audio[int(rate * .75):])
 
+    def test_consonant_guard_cuts_excess_without_dulling_a_matching_consonant(self):
+        from vocal_cleanup import tame_consonant_noise
+
+        rate = main.SR
+        time = np.arange(rate) / rate
+        low = .18 * np.sin(2 * np.pi * 440 * time)
+        treble = .10 * np.sin(2 * np.pi * 8200 * time)
+        generated = (low + treble)[:, None].astype('float32')
+        guide = (low + (time >= .5) * treble)[:, None].astype('float32')
+        result = tame_consonant_noise(generated, guide, rate)
+        first = slice(rate // 8, 3 * rate // 8)
+        last = slice(5 * rate // 8, 7 * rate // 8)
+        self.assertLess(np.linalg.norm(result[first, 0] - low[first]),
+                        .35 * np.linalg.norm(treble[first]))
+        np.testing.assert_allclose(result[last], generated[last], atol=1e-6)
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

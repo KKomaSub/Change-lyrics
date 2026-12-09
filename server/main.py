@@ -379,7 +379,10 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     if not takes:
         return None, '원곡 가수 음색 유사도 확인 실패'
     from singer_reference import FinalVoiceCheck
-    from vocal_cleanup import clear_vowels, match_vowel_color, restore_vowels, smooth_vowel_cycles
+    from vocal_cleanup import (
+        clear_vowels, match_vowel_color, recorded_vowel_excitation, restore_vowels,
+        smooth_vowel_cycles, tame_consonant_noise,
+    )
 
     boundaries_path = work / 'singer-boundaries.json'
     boundaries = json.loads(boundaries_path.read_text()) if boundaries_path.is_file() else []
@@ -412,11 +415,15 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
                                       for part in regions])
             restored = np.concatenate([restore_vowels(colored[part], guide[part], reference[part], SR)
                                        for part in regions])
+            recorded = np.concatenate([recorded_vowel_excitation(restored[part], guide[part], reference[part], SR)
+                                       for part in regions])
+            focused = tame_consonant_noise(recorded, guide, SR)
+            tamed = tame_consonant_noise(restored, guide, SR)
             cleaned = clear_vowels(take, guide, reference, SR)
             reference_level = active_level(reference, SR)
             contour = reference * (active_level(take, SR) / max(reference_level, 1e-5))
             phrased = follow_vocal_dynamics(take, contour)
-            for version in (restored, colored, periodic, cleaned, phrased, take):
+            for version in (focused, tamed, restored, colored, periodic, cleaned, phrased, take):
                 if not all(check.improves(version[part], others) for part, check, others in checks):
                     continue
                 matched_voice = True
@@ -438,7 +445,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 
 def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted, original_text, language, song_peak):
     from singer_reference import FinalVoiceCheck, singer_boundaries
-    from vocal_cleanup import match_vowel_color, restore_vowels, smooth_vowel_cycles
+    from vocal_cleanup import match_vowel_color, restore_vowels, smooth_vowel_cycles, tame_consonant_noise
 
     voice = FinalVoiceCheck(SINGER_MODELS, reference, vocal, SR)
     if singer_boundaries(reference, SR, voice.profiles):
@@ -447,7 +454,8 @@ def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted
     smoothed = smooth_vowel_cycles(vocal, vocal, reference, SR)
     colored = match_vowel_color(smoothed, vocal, reference, SR)
     restored = restore_vowels(colored, vocal, reference, SR)
-    for version in (restored, colored, smoothed, vocal):
+    focused = tame_consonant_noise(restored, vocal, SR)
+    for version in (focused, restored, colored, smoothed, vocal):
         if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
             continue
         mixed = mix_edited_segment(original_mix, version, backing)

@@ -146,3 +146,88 @@ def restore_vowels(vocal, guide, reference, rate):
     rebuilt = np.sqrt(gaussian_filter1d(np.mean(restored ** 2, axis=1), .012 * rate))
     restored *= np.clip(level / np.maximum(rebuilt, 1e-5), .6, 1.45)[:, None]
     return (vocal + .95 * wet * (restored - vocal)).astype(vocal.dtype)
+
+
+def recorded_vowel_excitation(vocal, guide, reference, rate):
+    """Use the recorded singer's waveform to carry the edited vowel resonances."""
+    import pyworld
+
+    if len(vocal) < rate // 3:
+        return vocal
+    original = reference
+    reference = restore_vowels(original, original, original, rate)
+    reference = smooth_vowel_cycles(reference, original, original, rate)
+    original_pitch, ticks = fundamental(reference, rate)
+    guide_pitch, _ = fundamental(guide, rate)
+    converted_pitch, _ = fundamental(vocal, rate)
+    original_note = np.maximum(1, original_pitch)
+    voiced = (original_pitch > 65) & (guide_pitch > 65) & (converted_pitch > 65)
+    voiced &= abs(np.log2(original_note / np.maximum(1, guide_pitch))) < .20
+    voiced &= abs(np.log2(original_note / np.maximum(1, converted_pitch))) < .22
+    if np.count_nonzero(voiced) < 20:
+        return vocal
+
+    fft = pyworld.get_cheaptrick_fft_size(rate, f0_floor=65)
+    window = min(round(.047 * rate), len(vocal), fft)
+    overlap = window - rate // 200
+    frequencies, times, source = stft(reference.T, rate, nperseg=window, noverlap=overlap, nfft=fft)
+    _, _, target = stft(vocal.T, rate, nperseg=window, noverlap=overlap, nfft=fft)
+
+    def envelope(wave, pitch):
+        mono = np.ascontiguousarray(wave.mean(axis=1), dtype='float64')
+        power = pyworld.cheaptrick(mono, pitch, ticks, rate, fft_size=fft, f0_floor=65)
+        return .5 * np.log(np.maximum(power.T, 1e-12))
+
+    old_formants = envelope(reference, original_pitch)
+    new_formants = envelope(vocal, converted_pitch)
+
+    def median_color(formants):
+        frames = formants[:, voiced]
+        return np.median(frames - np.mean(frames[2:90], axis=0), axis=1)
+
+    color = gaussian_filter1d(median_color(old_formants) - median_color(new_formants), 8)
+    formant_gain = .9 * (new_formants - old_formants) + .6 * np.clip(color, -1.5, 1.5)[:, None]
+    interpolated = np.stack([np.interp(times, ticks, row) for row in formant_gain])
+    adapted = source * np.exp(np.clip(interpolated, -3, 3))
+    old_level = np.sqrt(np.mean(abs(adapted) ** 2, axis=(0, 1)))
+    new_level = np.sqrt(np.mean(abs(target) ** 2, axis=(0, 1)))
+    level = np.clip(new_level / np.maximum(old_level, 1e-8), .05, 8)
+    adapted *= gaussian_filter1d(level, 2)
+
+    # Fade at word boundaries. Inside a steady vowel only the recorded
+    # excitation carries the formants, apart from the highest air band.
+    wet = np.clip(1.6 * gaussian_filter1d(voiced.astype(float), 2) - .6, 0, 1)
+    weights = np.exp(-(frequencies / 14000) ** 4)[:, None] * np.interp(times, ticks, wet)
+    restored = target + (adapted - target) * weights
+    _, audio = istft(restored, rate, nperseg=window, noverlap=overlap, nfft=fft)
+    matched = audio.T[:len(vocal)].astype(vocal.dtype)
+    return restore_vowels(matched, guide, original, rate)
+
+
+def tame_consonant_noise(vocal, guide, rate):
+    """Reduce short treble excess with the pronunciation guide as a ceiling."""
+    from scipy.ndimage import maximum_filter1d
+
+    if len(vocal) < rate // 5:
+        return vocal
+    window = min(2048, len(vocal))
+    overlap = window * 3 // 4
+    frequencies, _, actual = stft(vocal.T, rate, nperseg=window, noverlap=overlap)
+    _, _, expected = stft(guide.mean(axis=1), rate, nperseg=window, noverlap=overlap)
+    top = (frequencies >= 5800) & (frequencies < 19000)
+    body = (frequencies >= 200) & (frequencies < 5800)
+
+    def ratio(power):
+        upper = gaussian_filter1d(np.sum(power[top], axis=0), 1.2)
+        lower = gaussian_filter1d(np.sum(power[body], axis=0), 1.2)
+        return upper / np.maximum(lower, 1e-8)
+
+    measured = ratio(np.mean(abs(actual) ** 2, axis=0))
+    target = maximum_filter1d(np.minimum(.24, ratio(abs(expected) ** 2)), 5)
+    # Allow the guide's actual consonant noise and nearby timing variation.
+    ceiling = (.012 + target) * 10 ** (2 / 10)
+    gain = np.sqrt(np.clip(ceiling / np.maximum(measured, 1e-8), .18 ** 2, 1))
+    gain = gaussian_filter1d(gain, 1.1)
+    shelf = np.clip((frequencies - 4400) / 2700, 0, 1)
+    _, audio = istft(actual * (1 - shelf[:, None] * (1 - gain)), rate, nperseg=window, noverlap=overlap)
+    return audio.T[:len(vocal)].astype(vocal.dtype)
