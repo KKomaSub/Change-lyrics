@@ -97,3 +97,37 @@ def rebuild_clean_vocal(guide, reference, verified, rate):
     colored = transfer_color(reconstructed * gain, verified, guide, rate)
     desired = max(reference_level, active_level(verified, rate))
     return colored * (desired / max(active_level(colored, rate), 1e-6))
+
+
+def match_phrase_dynamics(vocal, guide, reference, rate):
+    """Follow the original singer's dynamics and taper excess vowel attacks."""
+    if len(vocal) < rate // 3:
+        return vocal
+    hop = rate // 200
+    frames = np.arange(0, len(vocal), hop)
+    sizes = np.diff(np.r_[frames, len(vocal)])
+
+    def levels(audio):
+        power = np.mean(audio ** 2, axis=1)
+        energy = np.add.reduceat(power, frames) / sizes
+        fast = 10 * np.log10(np.maximum(gaussian_filter1d(energy, 2.3), 1e-7))
+        slow = 10 * np.log10(np.maximum(gaussian_filter1d(energy, 9), 1e-7))
+        return fast - slow, slow - np.quantile(slow, .8)
+
+    attacks, body = levels(vocal)
+    original_attacks, original_body = levels(reference)
+
+    original_pitch, times = fundamental(reference, rate)
+    vocal_pitch, _ = fundamental(vocal, rate)
+    guide_pitch, _ = fundamental(guide, rate)
+    voiced = (vocal_pitch > 70) & (guide_pitch > 70)
+
+    def voiced_weight(mask):
+        return np.interp(frames / rate, times, gaussian_filter1d(mask.astype(float), 2.5))
+
+    shared = voiced_weight(voiced & (original_pitch > 70))
+    gain_db = np.clip(.72 * (original_body - body), -3, 2.3) * shared
+    excess = np.clip(attacks - np.maximum(0, original_attacks) - .7, 0, 3.4)
+    gain_db -= excess * voiced_weight(voiced)
+    gain_db = np.interp(np.arange(len(vocal)), frames, gaussian_filter1d(gain_db, 2.6))
+    return (vocal * 10 ** (gain_db[:, None] / 20)).astype(vocal.dtype)

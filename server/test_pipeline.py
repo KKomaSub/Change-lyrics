@@ -367,6 +367,22 @@ class Pipeline(unittest.TestCase):
                                                'keep all words', 'old line', 'en', Mock())
         self.assertIs(result, verified)
 
+    def test_phrase_dynamics_softens_a_vowel_peak_and_preserves_unvoiced_samples(self):
+        from harmonic_vocal import match_phrase_dynamics
+
+        rate = main.SR
+        times = np.arange(rate) / rate
+        reference = (.15 * np.sin(2 * np.pi * 240 * times))[:, None].astype('float32')
+        vocal = reference.copy()
+        burst = slice(round(.31 * rate), round(.35 * rate))
+        vocal[burst] *= 2.
+        ticks = np.arange(201) * .005
+        notes = np.where(ticks < .60, 240., 0.)
+        with patch('harmonic_vocal.fundamental', return_value=(notes, ticks)):
+            shaped = match_phrase_dynamics(vocal, reference, reference, rate)
+        self.assertLess(np.linalg.norm(shaped[burst]), .90 * np.linalg.norm(vocal[burst]))
+        np.testing.assert_allclose(shaped[round(.8 * rate):], vocal[round(.8 * rate):], atol=1e-7)
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

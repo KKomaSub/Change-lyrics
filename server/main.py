@@ -454,18 +454,21 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 
 def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backing, song_peak,
                          work, wanted, original_text, language, recognizer):
-    from harmonic_vocal import rebuild_clean_vocal
+    from harmonic_vocal import match_phrase_dynamics, rebuild_clean_vocal
 
     candidate = np.concatenate([rebuild_clean_vocal(guide[part], reference[part], verified[part], SR)
                                 for part, _, _ in checks])
-    if not all(check.improves(candidate[part], others) for part, check, others in checks):
-        return verified
-    if score_vocals(candidate, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
-        return verified
-    mixed = mix_edited_segment(original_mix, candidate, backing)
-    gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
-    if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
-        return candidate
+    phrased = np.concatenate([match_phrase_dynamics(candidate[part], guide[part], reference[part], SR)
+                              for part, _, _ in checks])
+    for version in (phrased, candidate):
+        if not all(check.improves(version[part], others) for part, check, others in checks):
+            continue
+        if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
+            continue
+        mixed = mix_edited_segment(original_mix, version, backing)
+        gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
+        if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
+            return version
     return verified
 
 
