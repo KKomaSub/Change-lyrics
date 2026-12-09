@@ -287,6 +287,19 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
             from rhythm import rhythm_anchors
 
             try:
+                # Seed-VC can perform the timbre conversion directly. Start
+                # from one connected utterance without a first conversion.
+                if os.getenv("LYRIC_SINGER_MODEL_DIR"):
+                    connected = trim_waveform_guide(guides[-1])
+                    source_anchors = (rhythm_anchors(reference, connected, original_text, text, RATE, FRAME)
+                                      if connected is not None else None)
+                    if source_anchors is not None:
+                        phrase = waveform_melody(guides[-1], original_pitch, len(reference), pyworld,
+                                                 preserve_consonants=True, anchors=source_anchors,
+                                                 articulate_words=True)
+                        if phrase is not None:
+                            path = output_file.with_stem(output_file.stem + "-continuous")
+                            sf.write(path, phrase, RATE, subtype="FLOAT")
                 spoken_guide = trim_waveform_guide(colors[-1])
                 anchors = (rhythm_anchors(reference, spoken_guide, original_text, text, RATE, FRAME)
                            if spoken_guide is not None else None)

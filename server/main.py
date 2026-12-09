@@ -275,7 +275,7 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
     return None
 
 def guided_vocals(original, wanted, original_text, language, work_dir, backing=None, original_mix=None,
-                   *, on_singer=None):
+                   *, on_singer=None, on_continuous=None):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
@@ -287,6 +287,11 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'발음 보정 실패 ({language}): {type(exc).__name__}', file=sys.stderr, flush=True)
         return None
+    continuous = output.with_stem(output.stem + '-continuous')
+    if on_continuous is not None and continuous.is_file():
+        guide = prepare_vocals(continuous, work_dir, original, match_reference_level=True)
+        if guide is not None and score_vocals(guide, work_dir, wanted, original_text, language) == 1.0:
+            on_continuous(guide)
     paired = output.with_stem(output.stem + '-paired')
     singer = output.with_stem(output.stem + '-singer')
     if singer.is_file():
@@ -440,11 +445,13 @@ def render_worker(d,lyrics):
         replacement = None
         used_guide = False
         used_singer = []
+        continuous_guides = []
         if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
                 replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing,
-                                            edited[a:b], on_singer=lambda: used_singer.append(index + 1))
+                                            edited[a:b], on_singer=lambda: used_singer.append(index + 1),
+                                            on_continuous=continuous_guides.append if SINGER_MODELS else None)
             if replacement is not None:
                 replacement = balance_guided_vocals(replacement, backing)
                 used_guide = True
@@ -478,10 +485,13 @@ def render_worker(d,lyrics):
         if SINGER_MODELS and new:
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 원곡 가수 음색으로 변환 중')
             song_peak = max(float(edited.max()), float(-edited.min()))
-            with tempfile.TemporaryDirectory(dir=d) as td:
-                replacement, failure = convert_sung_line(
-                    replacement, vocal, a, b, backing, edited[a:b], new, seg['text'], language, Path(td),
-                    song_peak=song_peak)
+            for guide in (*continuous_guides, replacement):
+                with tempfile.TemporaryDirectory(dir=d) as td:
+                    replacement, failure = convert_sung_line(
+                        guide, vocal, a, b, backing, edited[a:b], new, seg['text'], language, Path(td),
+                        song_peak=song_peak)
+                if replacement is not None:
+                    break
             if replacement is None:
                 failed_segments.append(index + 1)
                 applied_lyrics[index] = seg['text']
