@@ -349,6 +349,24 @@ class Pipeline(unittest.TestCase):
                         .35 * np.linalg.norm(treble[first]))
         np.testing.assert_allclose(result[last], generated[last], atol=1e-6)
 
+    def test_rebuilt_vocal_keeps_verified_take_if_a_word_is_lost_in_the_mix(self):
+        from unittest.mock import Mock
+
+        reference = np.full((main.SR, 2), .2, dtype='float32')
+        verified = reference * .9
+        rebuilt = reference * .7
+        singer = Mock()
+        singer.improves.return_value = True
+        checks = [(slice(None), singer, [])]
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('harmonic_vocal.rebuild_clean_vocal', return_value=rebuilt), \
+                patch.object(main, 'score_vocals', return_value=1.), \
+                patch.object(main, 'exported_line_matches', return_value=False):
+            result = main.verify_rebuilt_vocal(reference, reference, verified, checks, reference,
+                                               reference * 0, .2, Path(directory),
+                                               'keep all words', 'old line', 'en', Mock())
+        self.assertIs(result, verified)
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
