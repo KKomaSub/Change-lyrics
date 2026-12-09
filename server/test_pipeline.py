@@ -241,6 +241,25 @@ class Pipeline(unittest.TestCase):
         np.testing.assert_allclose(audio[[rate // 2, 3 * rate // 2], 0], [.15, .35], atol=1e-6)
         self.assertAlmostEqual(float(audio[rate, 0]), .25, delta=.001)
 
+    def test_vowel_smoothing_preserves_pitch_and_unvoiced_consonant(self):
+        from vocal_cleanup import smooth_vowel_cycles
+
+        rate = main.SR
+        samples = np.arange(rate)
+        wanted = .2 * np.sin(2 * np.pi * 250 * samples / rate)
+        rough = .055 * np.sin(2 * np.pi * 375 * samples / rate)
+        voice = (wanted + rough)[:, None].astype('float32')
+        times = np.arange(201) * .005
+        pitch = np.where(times < .65, 250., 0.)
+        with patch('vocal_cleanup.fundamental', return_value=(pitch, times)):
+            result = smooth_vowel_cycles(voice, voice, voice, rate)
+        check = slice(rate // 5, rate * 3 // 5)
+        spectrum = np.abs(np.fft.rfft(result[check, 0]))
+        before = np.abs(np.fft.rfft(voice[check, 0]))
+        self.assertGreater(spectrum[100], before[100] * .98)
+        self.assertLess(spectrum[150], before[150] * .35)
+        np.testing.assert_array_equal(result[int(rate * .75):], voice[int(rate * .75):])
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

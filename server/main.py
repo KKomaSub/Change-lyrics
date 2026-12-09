@@ -353,7 +353,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     if not takes:
         return None, '원곡 가수 음색 유사도 확인 실패'
     from singer_reference import FinalVoiceCheck
-    from vocal_cleanup import clear_vowels
+    from vocal_cleanup import clear_vowels, smooth_vowel_cycles
 
     boundaries_path = work / 'singer-boundaries.json'
     boundaries = json.loads(boundaries_path.read_text()) if boundaries_path.is_file() else []
@@ -377,11 +377,14 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
             forward = 10 ** (2.5 / 20)
             levels.extend([candidate * forward, balance_guided_vocals(candidate, backing) * forward])
         for take in levels:
+            # Keep the smoothing windows within their original singer's turn.
+            periodic = np.concatenate([smooth_vowel_cycles(take[part], guide[part], reference[part], SR)
+                                       for part in regions])
             cleaned = clear_vowels(take, guide, reference, SR)
             reference_level = active_level(reference, SR)
             contour = reference * (active_level(take, SR) / max(reference_level, 1e-5))
             phrased = follow_vocal_dynamics(take, contour)
-            for version in (cleaned, phrased, take):
+            for version in (periodic, cleaned, phrased, take):
                 if not all(check.improves(version[part], others) for part, check, others in checks):
                     continue
                 mixed = mix_edited_segment(original_mix, version, backing)
