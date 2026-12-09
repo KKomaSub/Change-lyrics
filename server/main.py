@@ -353,7 +353,15 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     if not takes:
         return None, '원곡 가수 음색 유사도 확인 실패'
     from singer_reference import FinalVoiceCheck
-    voice_check = FinalVoiceCheck(SINGER_MODELS, reference, guide, SR)
+    from vocal_cleanup import clear_vowels
+
+    boundaries_path = work / 'singer-boundaries.json'
+    boundaries = json.loads(boundaries_path.read_text()) if boundaries_path.is_file() else []
+    stops = [0, *boundaries, len(reference)]
+    regions = [slice(a, b) for a, b in zip(stops, stops[1:])]
+    profiles = [FinalVoiceCheck(SINGER_MODELS, reference[part], guide[part], SR) for part in regions]
+    checks = [(part, profile, [other for other in profiles if other is not profile])
+              for part, profile in zip(regions, profiles)]
     if 'spectral-diction.wav' in takes:
         takes.remove('spectral-diction.wav')
         takes.insert(0, 'spectral-diction.wav')
@@ -369,11 +377,12 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
             forward = 10 ** (2.5 / 20)
             levels.extend([candidate * forward, balance_guided_vocals(candidate, backing) * forward])
         for take in levels:
+            cleaned = clear_vowels(take, guide, reference, SR)
             reference_level = active_level(reference, SR)
             contour = reference * (active_level(take, SR) / max(reference_level, 1e-5))
             phrased = follow_vocal_dynamics(take, contour)
-            for version in (phrased, take):
-                if not voice_check.improves(version):
+            for version in (cleaned, phrased, take):
+                if not all(check.improves(version[part], others) for part, check, others in checks):
                     continue
                 mixed = mix_edited_segment(original_mix, version, backing)
                 gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))

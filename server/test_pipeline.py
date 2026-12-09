@@ -219,6 +219,28 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(np.argmax(spectrum), 440)
         self.assertLess(spectrum[1460], spectrum[440] * .01)
 
+    def test_singer_handoff_uses_separate_references(self):
+        from convert_singer import convert_turns
+
+        rate = main.SR
+        first = np.full((rate, 2), .15, dtype='float32')
+        second = np.full((rate, 2), .35, dtype='float32')
+        reference = np.concatenate((first, second))
+        guide = reference * 0
+        target_levels = []
+
+        def convert(assets, guide_path, reference_path, output_path, length):
+            local_reference, _ = sf.read(reference_path, dtype='float32')
+            target_levels.append(float(local_reference.mean()))
+            return np.full((length, 1), target_levels[-1], dtype='float32')
+
+        with tempfile.TemporaryDirectory() as directory, patch('convert_singer.converted_take', side_effect=convert):
+            audio = convert_turns(None, Path(directory), guide, reference, rate, [rate])
+        self.assertEqual(audio.shape, (2 * rate, 1))
+        np.testing.assert_allclose(target_levels, [.15, .35], atol=1e-6)
+        np.testing.assert_allclose(audio[[rate // 2, 3 * rate // 2], 0], [.15, .35], atol=1e-6)
+        self.assertAlmostEqual(float(audio[rate, 0]), .25, delta=.001)
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

@@ -30,7 +30,7 @@ def process_line(assets, work):
     import numpy as np
     import soundfile as sf
     import torch
-    from singer_reference import SingerReference
+    from singer_reference import FinalVoiceCheck, SingerReference, singer_boundaries
 
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     matcher = SingerReference(assets)
@@ -41,15 +41,21 @@ def process_line(assets, work):
         path = work / (name + ".wav")
         audio = sf.read(path, dtype="float32", always_2d=True)[0] if path.exists() else reference[:0]
         context.append(audio)
-    prompt = matcher.prompt(reference, *context, rate)
-    sf.write(work / "prompt.wav", prompt, rate, subtype="FLOAT")
-    output = work / "converted.wav"
-    convert(assets, work / "guide.wav", work / "prompt.wav", output)
-    signal, _ = sf.read(output, dtype="float32", always_2d=True)
-    length = len(guide)
-    if abs(len(signal) - length) > 1024:
-        raise ValueError("변환된 보컬과 원곡의 길이가 다릅니다.")
-    signal = np.pad(signal[:length], ((0, max(0, length - len(signal))), (0, 0)))
+    profiles = FinalVoiceCheck(assets, reference, guide, rate)
+    boundaries = singer_boundaries(reference, rate, profiles.profiles)
+    (work / "singer-boundaries.json").write_text(json.dumps(boundaries))
+    if boundaries:
+        signal = convert_turns(assets, work, guide, reference, rate, boundaries)
+    else:
+        def same_singer(chunk):
+            scores = profiles.scores(chunk)
+            return scores is not None and scores[1] >= .78
+
+        prompt = matcher.prompt(reference, *context, rate, matches=same_singer)
+        sf.write(work / "prompt.wav", prompt, rate, subtype="FLOAT")
+        signal = converted_take(assets, work / "guide.wav", work / "prompt.wav",
+                                work / "converted.wav", len(guide))
+    sf.write(work / "converted.wav", signal, rate, subtype="FLOAT")
     voice = matcher.embedding(reference[:15 * rate], rate)
     baseline = matcher.embedding(guide[:15 * rate], rate)
     ranked = []
@@ -57,11 +63,45 @@ def process_line(assets, work):
         threshold = float(voice @ baseline)
         for name, take in vocal_takes(signal, guide, rate, work):
             profile = matcher.embedding(take[:15 * rate], rate)
-            if profile is not None and float(voice @ profile) > threshold:
+            if profile is not None and (boundaries or float(voice @ profile) > threshold):
                 sf.write(work / name, take, rate, subtype="FLOAT")
                 ranked.append((float(voice @ profile), name))
     ranked.sort(reverse=True)
     (work / "takes.json").write_text(json.dumps([name for _, name in ranked]))
+
+
+def converted_take(assets, guide, reference, output, length):
+    import numpy as np
+    import soundfile as sf
+
+    convert(assets, guide, reference, output)
+    signal, _ = sf.read(output, dtype="float32", always_2d=True)
+    if abs(len(signal) - length) > 1024:
+        raise ValueError("변환된 보컬과 원곡의 길이가 다릅니다.")
+    return np.pad(signal[:length], ((0, max(0, length - len(signal))), (0, 0)))
+
+
+def convert_turns(assets, work, guide, reference, rate, boundaries):
+    import numpy as np
+    import soundfile as sf
+
+    length = len(guide)
+    output = np.zeros((length, 1), dtype="float32")
+    fade = round(.03 * rate)
+    points = [0, *boundaries, length]
+    guide_path = work / "turn-guide.wav"
+    reference_path = work / "turn-reference.wav"
+    for start, stop in zip(points, points[1:]):
+        left, right = max(0, start - fade), min(length, stop + fade)
+        sf.write(guide_path, guide[left:right], rate, subtype="FLOAT")
+        sf.write(reference_path, reference[start:stop], rate, subtype="FLOAT")
+        turn = converted_take(assets, guide_path, reference_path, work / "turn-converted.wav", right - left)
+        if left:
+            turn[:2 * fade] *= np.linspace(0, 1, 2 * fade)[:, None]
+        if right < length:
+            turn[-2 * fade:] *= np.linspace(1, 0, 2 * fade)[:, None]
+        output[left:right] += turn
+    return output
 
 
 def unclear_word_span(work, length, rate):
