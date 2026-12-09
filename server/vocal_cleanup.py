@@ -110,3 +110,39 @@ def match_vowel_color(vocal, guide, reference, rate):
     _, audio = istft(shaped, fs=rate, nperseg=window, noverlap=overlap)
     matched = audio.T[:len(vocal)].astype(vocal.dtype)
     return smooth_vowel_cycles(matched, guide, reference, rate)
+
+
+def restore_vowels(vocal, guide, reference, rate):
+    """Rebuild stable vowels from the median waveform across adjacent periods."""
+    from scipy.ndimage import median_filter
+
+    if len(vocal) < rate // 3:
+        return vocal
+    pitch, ticks = fundamental(vocal, rate)
+    reference_pitch, _ = fundamental(reference, rate)
+    guide_pitch, _ = fundamental(guide, rate)
+    ratio = np.maximum(1, pitch) / np.maximum(1, reference_pitch)
+    voiced = (pitch > 70) & (guide_pitch > 70) & (reference_pitch > 70)
+    voiced &= abs(np.log2(ratio)) < .22
+    if np.count_nonzero(voiced) < 10:
+        return vocal
+
+    times = np.arange(len(vocal)) / rate
+    phases = np.cumsum(np.interp(times, ticks, np.maximum(70., pitch))) / rate
+    wet = np.clip(1.55 * gaussian_filter1d(voiced.astype(float), 2) - .55, 0, 1)
+    wet = np.interp(times, ticks, wet)[:, None]
+
+    # Put each period on one phase grid. Outlier periods affect the median
+    # much less than a mean, which would spread isolated crackle into the note.
+    points_per_period = 128
+    grid = np.arange((int(phases[-1]) + 1) * points_per_period) / points_per_period
+    periods = np.column_stack([np.interp(grid, phases, channel) for channel in vocal.T])
+    periods = periods.reshape(-1, points_per_period, vocal.shape[1])
+    typical = median_filter(periods, size=(7, 1, 1), mode='nearest')
+    smooth = gaussian_filter1d(typical, 1, axis=0).reshape(-1, vocal.shape[1])
+    restored = np.column_stack([np.interp(phases, grid, channel) for channel in smooth.T])
+
+    level = np.sqrt(gaussian_filter1d(np.mean(vocal ** 2, axis=1), .012 * rate))
+    rebuilt = np.sqrt(gaussian_filter1d(np.mean(restored ** 2, axis=1), .012 * rate))
+    restored *= np.clip(level / np.maximum(rebuilt, 1e-5), .6, 1.45)[:, None]
+    return (vocal + .95 * wet * (restored - vocal)).astype(vocal.dtype)

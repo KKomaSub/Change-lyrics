@@ -302,6 +302,37 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(main.state(folder)['recorded_fallback_segments'], [1])
             self.assertEqual(main.state(folder)['converted_segments'], [])
 
+    def test_recovers_stem_gain_only_when_the_stems_recombine(self):
+        rate = main.SR
+        time = np.arange(rate) / rate
+        vocal = np.column_stack((.21 * np.sin(2 * np.pi * 270 * time),
+                                 .18 * np.sin(2 * np.pi * 270 * time))).astype('float32')
+        backing = np.column_stack((.29 * np.sin(2 * np.pi * 153 * time),
+                                   .30 * np.sin(2 * np.pi * 153 * time))).astype('float32')
+        v, b = main.restore_stem_levels(vocal + backing, vocal * .7, backing * .8)
+        np.testing.assert_allclose(v, vocal, atol=1e-6)
+        np.testing.assert_allclose(b, backing, atol=1e-6)
+        other = np.roll(vocal, 10, axis=0)
+        v, b = main.restore_stem_levels(other + backing, vocal, backing)
+        np.testing.assert_array_equal(v, vocal)
+        np.testing.assert_array_equal(b, backing)
+
+    def test_vowel_median_discards_isolated_clicks_without_touching_consonants(self):
+        from vocal_cleanup import restore_vowels
+
+        rate = main.SR
+        time = np.arange(rate) / rate
+        clean = (.15 * np.sin(2 * np.pi * 245 * time))[:, None].astype('float32')
+        audio = clean.copy()
+        point = int(rate * .32)
+        audio[point:point + 9, 0] += .3
+        ticks = np.arange(201) * .005
+        pitch = np.where(ticks < .65, 245., 0.)
+        with patch('vocal_cleanup.fundamental', return_value=(pitch, ticks)):
+            result = restore_vowels(audio, clean, clean, rate)
+        self.assertLess(np.max(np.abs(result[point:point + 9] - clean[point:point + 9])), .08)
+        np.testing.assert_array_equal(result[int(rate * .75):], audio[int(rate * .75):])
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

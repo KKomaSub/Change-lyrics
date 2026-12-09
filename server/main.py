@@ -133,6 +133,24 @@ def fit(x,n):
     if len(x)>=n: return x[:n].copy()
     return np.pad(x,((0,n-len(x)),(0,0)))
 
+def restore_stem_levels(original, vocals, backing):
+    """Undo independent gain normalization when the stems match the mix."""
+    length = min(len(original), len(vocals), len(backing))
+    if length < SR // 4:
+        return vocals, backing
+    step = max(1, length // 120_000)
+    source = original[:length:step].ravel().astype('float64')
+    stems = np.column_stack((vocals[:length:step].ravel(), backing[:length:step].ravel()))
+    factors, _, rank, _ = np.linalg.lstsq(stems.astype('float64'), source, rcond=None)
+    if rank != 2 or np.any((factors < .98) | (factors > 3)):
+        return vocals, backing
+    residual = np.linalg.norm(source - stems @ factors)
+    before = np.linalg.norm(source - stems.sum(axis=1))
+    if residual > min(.45 * before, .035 * np.linalg.norm(source)) or before <= 1e-5:
+        return vocals, backing
+    return vocals * np.float32(factors[0]), backing * np.float32(factors[1])
+
+
 def mix_edited_segment(original, vocal, backing):
     length = len(original)
     fade = min(round(.035 * SR), length // 2)
@@ -361,7 +379,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     if not takes:
         return None, '원곡 가수 음색 유사도 확인 실패'
     from singer_reference import FinalVoiceCheck
-    from vocal_cleanup import clear_vowels, match_vowel_color, smooth_vowel_cycles
+    from vocal_cleanup import clear_vowels, match_vowel_color, restore_vowels, smooth_vowel_cycles
 
     boundaries_path = work / 'singer-boundaries.json'
     boundaries = json.loads(boundaries_path.read_text()) if boundaries_path.is_file() else []
@@ -392,11 +410,13 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
                                        for part in regions])
             colored = np.concatenate([match_vowel_color(periodic[part], guide[part], reference[part], SR)
                                       for part in regions])
+            restored = np.concatenate([restore_vowels(colored[part], guide[part], reference[part], SR)
+                                       for part in regions])
             cleaned = clear_vowels(take, guide, reference, SR)
             reference_level = active_level(reference, SR)
             contour = reference * (active_level(take, SR) / max(reference_level, 1e-5))
             phrased = follow_vocal_dynamics(take, contour)
-            for version in (colored, periodic, cleaned, phrased, take):
+            for version in (restored, colored, periodic, cleaned, phrased, take):
                 if not all(check.improves(version[part], others) for part, check, others in checks):
                     continue
                 matched_voice = True
@@ -418,7 +438,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 
 def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted, original_text, language, song_peak):
     from singer_reference import FinalVoiceCheck, singer_boundaries
-    from vocal_cleanup import match_vowel_color, smooth_vowel_cycles
+    from vocal_cleanup import match_vowel_color, restore_vowels, smooth_vowel_cycles
 
     voice = FinalVoiceCheck(SINGER_MODELS, reference, vocal, SR)
     if singer_boundaries(reference, SR, voice.profiles):
@@ -426,7 +446,8 @@ def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted
     recognizer = load_transcriber(DEVICE)
     smoothed = smooth_vowel_cycles(vocal, vocal, reference, SR)
     colored = match_vowel_color(smoothed, vocal, reference, SR)
-    for version in (colored, smoothed, vocal):
+    restored = restore_vowels(colored, vocal, reference, SR)
+    for version in (restored, colored, smoothed, vocal):
         if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
             continue
         mixed = mix_edited_segment(original_mix, version, backing)
@@ -476,6 +497,7 @@ def render_worker(d,lyrics):
                or (not text.strip() and segments[i]['text'].strip())]
     if s['mode']=='mix':
         edited,_=sf.read(d/'original.wav',dtype='float32',always_2d=True)
+        vocal, inst = restore_stem_levels(edited, vocal, inst)
     else:
         edited = fit(inst, max(len(vocal), len(inst)))
         edited[:len(vocal)] += vocal
