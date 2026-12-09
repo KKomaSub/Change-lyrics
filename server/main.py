@@ -454,13 +454,20 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 
 def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backing, song_peak,
                          work, wanted, original_text, language, recognizer):
-    from harmonic_vocal import match_phrase_dynamics, rebuild_clean_vocal
+    from harmonic_vocal import match_phrase_dynamics, rebuild_clean_vocal, restore_vowel_projection
 
+    def shape(part):
+        aligned, original, tone = guide[part], reference[part], verified[part]
+        voiced = rebuild_clean_vocal(aligned, original, tone, SR, color_strength=.54)
+        phrased = match_phrase_dynamics(voiced, aligned, original, SR)
+        return restore_vowel_projection(phrased, aligned, original, SR)
+
+    focused = np.concatenate([shape(part) for part, _, _ in checks])
     candidate = np.concatenate([rebuild_clean_vocal(guide[part], reference[part], verified[part], SR)
                                 for part, _, _ in checks])
     phrased = np.concatenate([match_phrase_dynamics(candidate[part], guide[part], reference[part], SR)
                               for part, _, _ in checks])
-    for version in (phrased, candidate):
+    for version in (focused, phrased, candidate):
         if not all(check.improves(version[part], others) for part, check, others in checks):
             continue
         if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:

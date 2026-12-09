@@ -383,6 +383,31 @@ class Pipeline(unittest.TestCase):
         self.assertLess(np.linalg.norm(shaped[burst]), .90 * np.linalg.norm(vocal[burst]))
         np.testing.assert_allclose(shaped[round(.8 * rate):], vocal[round(.8 * rate):], atol=1e-7)
 
+    def test_vowel_resonance_recovery_leaves_sibilance_and_unvoiced_audio_alone(self):
+        from harmonic_vocal import restore_vowel_projection
+
+        rate = main.SR
+        time = np.arange(rate) / rate
+        body = .2 * np.sin(2 * np.pi * 500 * time)
+        presence = .01 * np.sin(2 * np.pi * 2500 * time)
+        sibilance = .014 * np.sin(2 * np.pi * 8500 * time)
+        vocal = (body + presence + sibilance)[:, None].astype('float32')
+        reference = (body + 3.5 * presence + sibilance)[:, None].astype('float32')
+        ticks = np.arange(201) * .005
+        notes = np.where(ticks < .70, 250., 0.)
+        with patch('harmonic_vocal.fundamental', return_value=(notes, ticks)):
+            result = restore_vowel_projection(vocal, vocal, reference, rate)
+
+        region = slice(rate // 5, 3 * rate // 5)
+        original = abs(np.fft.rfft(vocal[region, 0]))
+        edited = abs(np.fft.rfft(result[region, 0]))
+        lower, mid, high = 200, 1000, 3400
+        unvoiced = slice(4 * rate // 5, None)
+        level = np.linalg.norm(result[unvoiced]) / np.linalg.norm(vocal[unvoiced])
+        self.assertGreater(edited[mid] / edited[lower], 1.2 * original[mid] / original[lower])
+        self.assertAlmostEqual(edited[high] / (original[high] * level), 1., delta=.005)
+        np.testing.assert_allclose(result[unvoiced], vocal[unvoiced] * level, atol=1e-6)
+
     def test_louder_second_edit_rechecks_first_at_export_volume(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
