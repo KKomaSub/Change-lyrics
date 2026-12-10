@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import unicodedata
 
 import numpy as np
 import soundfile as sf
@@ -54,6 +55,18 @@ def speech_guides(text, style, models, speed, language):
     disable_telemetry_events()
     engine = TTS(model_dir=models, auto_download=False, intra_op_num_threads=2, inter_op_num_threads=1)
     voice = engine.get_voice_style(style)
+    if language == "ko":
+        if not engine.is_multilingual:
+            raise ValueError("한국어를 지원하는 Supertonic 모델이 필요합니다.")
+        # Keep Hangul and the model's native Korean pronunciation rules.
+        text = unicodedata.normalize("NFKC", text)
+        korean = []
+        for pace in (speed, min(speed, .82)):
+            np.random.seed(GUIDE_SEED)
+            signal, _ = engine.synthesize(text, voice_style=voice, lang="ko", speed=pace)
+            korean.append(librosa.resample(np.asarray(signal).ravel().astype(np.float64),
+                                           orig_sr=engine.sample_rate, target_sr=RATE))
+        return korean
     separate, paired = english_parts(text) if language == "en" else ([text], [text])
     if len(separate) == 1:
         signal, _ = engine.synthesize(text, voice_style=voice, lang=language, speed=speed)
@@ -263,6 +276,38 @@ def follow_melody(analysis, original_pitch, length, world):
     return result
 
 
+KOREAN_TAKES = ("native-timed", "native-wave", "native-spectrum")
+
+
+def native_korean_takes(guides, reference, notes, output, original, wanted, world):
+    from rhythm import rhythm_anchors
+    from synthesis import HANGUL, load_transcriber
+
+    original, wanted = (unicodedata.normalize("NFKC", text) for text in (original, wanted))
+    aligner = load_transcriber("cpu") if HANGUL.search(original) else None
+    length = len(reference)
+    for number, guide in enumerate(guides):
+        trimmed = trim_waveform_guide(guide)
+        if trimmed is None:
+            continue
+        if aligner is not None:
+            anchors = rhythm_anchors(reference, trimmed, original, wanted, RATE, FRAME, "ko", model=aligner)
+            if anchors is not None:
+                timed = waveform_melody(guide, notes, length, world, True, anchors=anchors,
+                                        articulate_words=True)
+                if timed is not None:
+                    sf.write(output.with_stem(f"{output.stem}-native-timed-{number}"), timed, RATE,
+                             subtype="FLOAT")
+        waveform = waveform_melody(guide, notes, length, world, True)
+        if waveform is not None:
+            sf.write(output.with_stem(f"{output.stem}-native-wave-{number}"), waveform, RATE, subtype="FLOAT")
+        analysis = analyze_guide(guide, world)
+        if np.any(analysis[0] > 0):
+            spectrum = follow_melody(analysis, notes, length, world)
+            sf.write(output.with_stem(f"{output.stem}-native-spectrum-{number}"), spectrum, RATE,
+                     subtype="FLOAT")
+
+
 def generate(reference_file, output_file, text, asset_dir, speed=1.05, language="ko", original_text=""):
     import librosa
     import pyworld
@@ -277,6 +322,9 @@ def generate(reference_file, output_file, text, asset_dir, speed=1.05, language=
         raise ValueError("원본 보컬의 음정을 충분히 찾을 수 없습니다.")
     style = "F1" if np.median(notes) >= 175 else "M1"
     guides = speech_guides(text, style, asset_dir / "supertonic", speed, language)
+    if language == "ko":
+        native_korean_takes(guides, reference, original_pitch, output_file, original_text, text, pyworld)
+        return
     colors = convert_timbres(guides, reference, asset_dir / "openvoice-model" / "converter")
     outputs = [output_file, output_file.with_stem(output_file.stem + "-paired")]
     waveform_outputs = [path.with_stem(path.stem + "-wave") for path in outputs]

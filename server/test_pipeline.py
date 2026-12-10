@@ -95,6 +95,80 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(main.state(d)['guided_segments'], [1])
             self.assertEqual(main.state(d)['failed_segments'], [])
 
+    def test_hangul_edit_can_use_native_guide_without_ace_on_an_english_song(self):
+        from fastapi.testclient import TestClient
+
+        wanted = '오늘은 늦게 갈게'
+        original = 'Where are you going'
+        time = np.arange(main.SR) / main.SR
+        vocal = (.14 * np.sin(2 * np.pi * 210 * time))[:, None].repeat(2, axis=1)
+        with TestClient(main.app, headers={'Authorization': 'Bearer smoke-test'}) as client, \
+                patch.object(main, 'find_editor', return_value=None), \
+                patch.object(main, 'SINGER_MODELS', None), \
+                patch.object(main, 'GUIDE_MODELS', 'installed'), \
+                patch.object(main, 'pool') as pool:
+            response = client.post('/jobs', json={'mode': 'split', 'authorized': True})
+            job = response.json()['id']
+            directory = main.folder(job)
+            sf.write(directory / 'vocals.wav', vocal, main.SR, subtype='FLOAT')
+            sf.write(directory / 'instrumental.wav', vocal * 0, main.SR, subtype='FLOAT')
+            main.update(directory, state='ready', language='en',
+                        segments=[{'start': 0, 'end': 1, 'text': original}])
+            response = client.post(f'/jobs/{job}/render', json={'lyrics': [wanted]})
+            self.assertEqual(response.status_code, 200)
+            pool.submit.assert_called_once_with(main.guarded, directory, main.render_worker, [wanted])
+
+            run = main.run
+
+            def native(*args, **kwargs):
+                if args[0] == 'ffmpeg':
+                    return run(*args, **kwargs)
+                self.assertEqual(args[-2], 'ko')
+                self.assertEqual(args[4].read_text(encoding='utf-8'), wanted)
+                sf.write(args[3].with_stem('guide-native-timed-0'), vocal, main.SR, subtype='FLOAT')
+
+            with patch.object(main, 'load_transcriber'), patch.object(main, 'run', side_effect=native), \
+                    patch.object(main, 'sung_transcript', return_value=wanted) as verify:
+                main.render_worker(directory, [wanted])
+                self.assertGreaterEqual(verify.call_count, 2)
+                self.assertTrue(all(call.args[2] == 'ko' for call in verify.call_args_list))
+            self.assertEqual(main.state(directory)['applied_lyrics'], [wanted])
+            self.assertEqual(main.state(directory)['failed_segments'], [])
+
+    def test_expressive_pitch_keeps_a_glide_and_rejects_a_single_tracking_spike(self):
+        from harmonic_vocal import expressive_pitch
+
+        frames = np.arange(160)
+        glide = 210 * 2 ** (frames / 210)
+        reference = glide * 2 ** (.038 * np.sin(2 * np.pi * frames / 34))
+        observed = reference.copy()
+        observed[75] *= 1.14
+        guide = glide.copy()
+        guide[111:119] = 0.
+        shared = guide > 65
+        result = expressive_pitch(guide, observed, shared)
+        self.assertLess(abs(np.log2(result[75] / reference[75])), .012)
+        np.testing.assert_allclose(result[23:65], reference[23:65], rtol=.004)
+        self.assertTrue(np.all(result[111:119] == 0))
+
+    def test_korean_export_checks_the_rendered_lead_only_when_it_is_audible(self):
+        time = np.arange(main.SR) / main.SR
+        voice = (.2 * np.sin(2 * np.pi * 1900 * time))[:, None].repeat(2, axis=1)
+        backing = (.1 * np.sin(2 * np.pi * 3350 * time))[:, None].repeat(2, axis=1)
+        wanted = '오늘은 늦게 갈게'
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(main, 'recognize_candidate', side_effect=['늦게', wanted, '늦게']) as decode:
+            directory = Path(directory)
+            self.assertTrue(main.exported_line_matches(
+                voice + backing, .7, directory, wanted, 'ko', accompaniment=backing,
+            ))
+            lead, _ = sf.read(directory / 'export-lead.wav')
+            np.testing.assert_allclose(lead, .7 * voice, atol=4e-5)
+            self.assertFalse(main.exported_line_matches(
+                .1 * voice + backing, .7, directory, wanted, 'ko', accompaniment=backing,
+            ))
+            self.assertEqual(decode.call_count, 3)
+
     def test_guided_edit_chooses_the_take_with_more_intelligible_lyrics(self):
         with tempfile.TemporaryDirectory(dir=main.ROOT) as directory:
             d = Path(directory)

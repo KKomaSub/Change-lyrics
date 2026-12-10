@@ -86,7 +86,7 @@ def snap_onsets(rough, peaks, salience):
     return selected
 
 
-def rhythm_anchors(reference, guide, original, wanted, sample_rate, hop):
+def rhythm_anchors(reference, guide, original, wanted, sample_rate, hop, language="en", *, model=None):
     from synthesis import load_transcriber
 
     syllables = re.findall(r"[가-힣]", original)
@@ -94,13 +94,22 @@ def rhythm_anchors(reference, guide, original, wanted, sample_rate, hop):
         return None
     if max(len(reference), len(guide)) > 29 * sample_rate:
         return None
-    offsets = english_word_offsets(wanted)
-    if not offsets or len(offsets) < 4 or offsets[-1] != len(syllables):
-        return None
+    if language == "ko":
+        target_syllables = re.findall(r"[가-힣]", wanted)
+        if len(target_syllables) != len(syllables) or sum(c.isalnum() for c in wanted) != len(target_syllables):
+            return None
+        guide_text = " ".join(target_syllables)
+        offsets = list(range(len(syllables) + 1))
+    else:
+        guide_text = wanted
+        offsets = english_word_offsets(wanted)
+        if not offsets or len(offsets) < 4 or offsets[-1] != len(syllables):
+            return None
 
-    model = load_transcriber("cpu")
+    if model is None:
+        model = load_transcriber("cpu")
     original_starts = aligned_starts(model, reference, sample_rate, " ".join(syllables), "ko")
-    guide_starts = aligned_starts(model, guide, sample_rate, wanted, "en")
+    guide_starts = aligned_starts(model, guide, sample_rate, guide_text, language)
     if len(original_starts) != len(syllables) or len(guide_starts) != len(offsets) - 1:
         return None
     if np.any(np.diff(original_starts) < .05) or np.any(np.diff(guide_starts) < .035):

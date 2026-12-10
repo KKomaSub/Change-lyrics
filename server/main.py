@@ -109,6 +109,15 @@ def health():
 @app.get('/jobs/{id}',dependencies=[Depends(auth)])
 def get(id:str): return state(folder(id))
 
+def edit_languages(original, wanted, song_language):
+    source = 'ko' if HANGUL.search(original) else song_language
+    return source, lyric_language(wanted, source)
+
+
+def has_pronunciation_guide(source, target):
+    return bool(GUIDE_MODELS and (target == 'ko' or (target == 'en' and source == 'ko')))
+
+
 @app.post('/jobs/{id}/render',dependencies=[Depends(auth)])
 async def render(id:str,request:Request):
     d=folder(id); data=await request.json(); lyrics=data.get('lyrics')
@@ -117,14 +126,16 @@ async def render(id:str,request:Request):
         if s['state'] not in ('ready','done'): raise HTTPException(409,'Not ready')
         if not isinstance(lyrics,list) or len(lyrics)!=len(s['segments']) or any(not isinstance(x,str) or len(x)>1000 or '|' in x for x in lyrics): raise HTTPException(400,'Keep segment count and omit pipe characters')
         changes=[(x,y) for x,y in zip(s['segments'],lyrics) if x['text'].strip()!=y.strip()]
-        new_lines = [new for _, new in changes if new]
+        new_lines = [edit_languages(seg['text'], new, s.get('language')) for seg, new in changes if new.strip()]
         editor = find_editor()
         if new_lines and editor is None:
-            if s.get('language') == 'ko' or any(HANGUL.search(line) for line in new_lines):
+            unsupported = [(source, target) for source, target in new_lines
+                           if not has_pronunciation_guide(source, target)]
+            if any(target == 'ko' for _, target in unsupported):
                 raise HTTPException(503, '한국어 합성 모델이 서버에 설치되어 있지 않습니다.')
-            if s.get('language') not in ('en', 'zh'):
+            if any(target not in ('en', 'zh') for _, target in unsupported):
                 raise HTTPException(503, '이 언어를 처리할 합성 모델이 서버에 설치되어 있지 않습니다.')
-            if not (MODEL / 'infer_api.py').is_file():
+            if unsupported and not (MODEL / 'infer_api.py').is_file():
                 raise HTTPException(503, '보컬 합성 모델이 서버에 설치되어 있지 않습니다.')
         update(d,state='queued',progress=0,message='음악 생성 대기');pool.submit(guarded,d,render_worker,lyrics)
     return {'ok':True}
@@ -251,7 +262,10 @@ def score_vocals(candidate, work_dir, wanted, original_text, language, *, recogn
         candidate = candidate * (.98 / peak)
     sf.write(candidate_path, candidate, SR, subtype='FLOAT')
     if recognizer is None:
-        heard_text = recognize_candidate(candidate_path, language, DEVICE)
+        if language == 'ko':
+            heard_text = recognize_candidate(candidate_path, language, DEVICE, expected=wanted)
+        else:
+            heard_text = recognize_candidate(candidate_path, language, DEVICE)
     else:
         heard_text = sung_transcript(recognizer, str(candidate_path), language, wanted)
     return edit_match_score(heard_text, wanted, original_text)
@@ -295,8 +309,38 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
             return candidate
     return None
 
+def choose_korean_guide(output, original, backing, original_mix, wanted, original_text, *, converting,
+                        song_peak):
+    from harmonic_vocal import match_diction_level
+    from korean_guide import KOREAN_TAKES
+
+    recognizer = load_transcriber(DEVICE)
+    for kind in KOREAN_TAKES:
+        for path in sorted(output.parent.glob(f'{output.stem}-{kind}-*.wav')):
+            candidate = prepare_vocals(path, output.parent, original, match_reference_level=True)
+            if candidate is None:
+                continue
+            if score_vocals(candidate, output.parent, wanted, original_text, 'ko', recognizer=recognizer) != 1.0:
+                continue
+            if converting or backing is None:
+                return candidate
+            source = original_mix if original_mix is not None else original + backing
+            accompaniment = korean_accompaniment(source, backing, 'ko')
+            forward = match_diction_level(candidate, original, SR)
+            for version in (forward, candidate):
+                leveled = balance_guided_vocals(version, backing)
+                mixed = mix_edited_segment(source, leveled, backing)
+                gain = wav_gain(max(song_peak, float(abs(mixed).max())))
+                if exported_line_matches(mixed, gain, output.parent, wanted, 'ko', recognizer=recognizer,
+                                         accompaniment=accompaniment):
+                    if score_vocals(leveled, output.parent, wanted, original_text, 'ko',
+                                    recognizer=recognizer) == 1.0:
+                        return version
+    return None
+
+
 def guided_vocals(original, wanted, original_text, language, work_dir, backing=None, original_mix=None,
-                   *, on_singer=None, on_continuous=None, on_recorded=None, on_timed=None):
+                   *, on_singer=None, on_continuous=None, on_recorded=None, on_timed=None, song_peak=0.):
     source, output, text = (work_dir / name for name in ('ref.wav', 'guide.wav', 'guide.txt'))
     sf.write(source, original, SR, subtype='FLOAT')
     text.write_text(wanted, encoding='utf-8')
@@ -308,6 +352,9 @@ def guided_vocals(original, wanted, original_text, language, work_dir, backing=N
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'발음 보정 실패 ({language}): {type(exc).__name__}', file=sys.stderr, flush=True)
         return None
+    if language == 'ko':
+        return choose_korean_guide(output, original, backing, original_mix, wanted, original_text,
+                                   converting=on_continuous is not None, song_peak=song_peak)
     continuous = output.with_stem(output.stem + '-continuous')
     if on_continuous is not None and continuous.is_file():
         guide = prepare_vocals(continuous, work_dir, original, match_reference_level=True)
@@ -355,14 +402,45 @@ def wav_gain(peak):
     return .98 / peak if peak > 1 else 1.0
 
 
-def exported_line_matches(mixed, gain, work, wanted, language, *, recognizer=None):
+def korean_accompaniment(original, backing, language):
+    if language == 'ko':
+        return mix_edited_segment(original, np.zeros_like(original), backing)
+    return None
+
+
+def exported_line_matches(mixed, gain, work, wanted, language, *, recognizer=None, accompaniment=None):
     path = work / 'export-check.wav'
     sf.write(path, mixed * gain, SR, subtype='PCM_16')
-    if recognizer is None:
-        heard = recognize_candidate(path, language, DEVICE, expected=wanted)
-    else:
-        heard = sung_transcript(recognizer, str(path), language, wanted)
-    return comparable_lyrics(heard) == comparable_lyrics(wanted)
+    expected = comparable_lyrics(wanted)
+
+    def matches(file):
+        if recognizer is None:
+            heard = recognize_candidate(file, language, DEVICE, expected=wanted)
+        else:
+            heard = sung_transcript(recognizer, str(file), language, wanted)
+        return comparable_lyrics(heard) == expected
+
+    if matches(path):
+        return True
+    if language != 'ko' or accompaniment is None:
+        return False
+
+    # Audit the Korean lead that is actually in the PCM export when backing
+    # confuses transcription. Require it to carry at least as much energy
+    # as the backing in the band that carries pronunciation.
+    from scipy.signal import butter, sosfiltfilt
+
+    stored, _ = sf.read(path, dtype='float32', always_2d=True)
+    background = accompaniment * gain
+    lead = stored - background
+    band = butter(2, (1050, 5100), btype='bandpass', fs=SR, output='sos')
+    lead_level = active_level(sosfiltfilt(band, lead, axis=0), SR)
+    background_level = active_level(sosfiltfilt(band, background, axis=0), SR)
+    if lead_level < max(.003, background_level):
+        return False
+    path = work / 'export-lead.wav'
+    sf.write(path, lead, SR, subtype='FLOAT')
+    return matches(path)
 
 
 def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted, original_text, language, work,
@@ -388,6 +466,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
         clear_vowels, match_vowel_color, recorded_vowel_excitation, restore_vowels,
         smooth_vowel_cycles, tame_consonant_noise,
     )
+    accompaniment = korean_accompaniment(original_mix, backing, language)
 
     boundaries_path = work / 'singer-boundaries.json'
     boundaries = json.loads(boundaries_path.read_text()) if boundaries_path.is_file() else []
@@ -396,12 +475,35 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
     profiles = [FinalVoiceCheck(SINGER_MODELS, reference[part], guide[part], SR) for part in regions]
     checks = [(part, profile, [other for other in profiles if other is not profile])
               for part, profile in zip(regions, profiles)]
+    recognizer = None
+    neural_path = work / 'neural.wav'
+    if language == 'ko' and neural_path.is_file():
+        from harmonic_vocal import match_diction_level, transfer_color
+
+        neural = prepare_vocals(neural_path, work, reference, match_reference_level=True)
+        if neural is not None:
+            recognizer = load_transcriber(DEVICE)
+            forward = match_diction_level(guide, reference, SR)
+            # Use the converted spectral color with the intact native
+            # pronunciation waveform wherever Korean consonants survive.
+            for strength in (.32, .20):
+                native = np.concatenate([transfer_color(forward[p], neural[p], guide[p], SR, strength=strength)
+                                         for p in regions])
+                if not all(profile.improves(native[part], others) for part, profile, others in checks):
+                    continue
+                if score_vocals(native, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
+                    continue
+                mixed = mix_edited_segment(original_mix, native, backing)
+                gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
+                if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer,
+                                         accompaniment=accompaniment):
+                    return verify_rebuilt_vocal(guide, reference, native, checks, original_mix, backing, song_peak,
+                                                work, wanted, original_text, language, recognizer), None
     if 'spectral-diction.wav' in takes:
         takes.remove('spectral-diction.wav')
         takes.insert(0, 'spectral-diction.wav')
     matched_voice = False
     matched_solo = False
-    recognizer = None
     for name in takes:
         candidate = prepare_vocals(work / name, work, reference, match_reference_level=True)
         if candidate is None:
@@ -439,7 +541,8 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
                 matched_solo = True
                 mixed = mix_edited_segment(original_mix, version, backing)
                 gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
-                if not exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
+                if not exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer,
+                                             accompaniment=accompaniment):
                     continue
                 improved = verify_rebuilt_vocal(
                     timed_guide if timed_guide is not None else guide, reference, version,
@@ -455,31 +558,38 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backing, song_peak,
                          work, wanted, original_text, language, recognizer):
     from harmonic_vocal import match_phrase_dynamics, rebuild_clean_vocal, restore_vowel_projection
+    accompaniment = korean_accompaniment(original_mix, backing, language)
 
-    def shape(part):
+    def shape(part, expressive):
         aligned, original, tone = guide[part], reference[part], verified[part]
-        voiced = rebuild_clean_vocal(aligned, original, tone, SR, color_strength=.54)
+        voiced = rebuild_clean_vocal(aligned, original, tone, SR, color_strength=.54, expressive=expressive)
         phrased = match_phrase_dynamics(voiced, aligned, original, SR)
-        return restore_vowel_projection(phrased, aligned, original, SR)
+        return restore_vowel_projection(phrased, aligned, original, SR, expressive=expressive)
 
-    focused = np.concatenate([shape(part) for part, _, _ in checks])
-    candidate = np.concatenate([rebuild_clean_vocal(guide[part], reference[part], verified[part], SR)
-                                for part, _, _ in checks])
-    phrased = np.concatenate([match_phrase_dynamics(candidate[part], guide[part], reference[part], SR)
+    def candidates():
+        for expressive in (True, False):
+            yield np.concatenate([shape(part, expressive) for part, _, _ in checks])
+        candidate = np.concatenate([rebuild_clean_vocal(guide[part], reference[part], verified[part], SR)
+                                    for part, _, _ in checks])
+        yield np.concatenate([match_phrase_dynamics(candidate[part], guide[part], reference[part], SR)
                               for part, _, _ in checks])
-    for version in (focused, phrased, candidate):
+        yield candidate
+
+    for version in candidates():
         if not all(check.improves(version[part], others) for part, check, others in checks):
             continue
         if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
             continue
         mixed = mix_edited_segment(original_mix, version, backing)
         gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
-        if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
+        if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer,
+                                 accompaniment=accompaniment):
             return version
     return verified
 
 
-def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted, original_text, language, song_peak):
+def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted, original_text, language,
+                           song_peak, *, rebuild_from_reference=False):
     from singer_reference import FinalVoiceCheck, singer_boundaries
     from vocal_cleanup import match_vowel_color, restore_vowels, smooth_vowel_cycles, tame_consonant_noise
 
@@ -487,16 +597,32 @@ def recover_recorded_vocal(vocal, reference, backing, original_mix, work, wanted
     if singer_boundaries(reference, SR, voice.profiles):
         return None
     recognizer = load_transcriber(DEVICE)
-    smoothed = smooth_vowel_cycles(vocal, vocal, reference, SR)
-    colored = match_vowel_color(smoothed, vocal, reference, SR)
-    restored = restore_vowels(colored, vocal, reference, SR)
-    focused = tame_consonant_noise(restored, vocal, SR)
-    for version in (focused, restored, colored, smoothed, vocal):
+    accompaniment = korean_accompaniment(original_mix, backing, language)
+    if rebuild_from_reference:
+        from harmonic_vocal import (match_diction_level, match_phrase_dynamics, rebuild_clean_vocal,
+                                    restore_vowel_projection, transfer_color)
+
+        forward = match_diction_level(vocal, reference, SR)
+        pronounced = transfer_color(forward, reference, vocal, SR, strength=.20)
+        rebuilt = rebuild_clean_vocal(vocal, reference, reference, SR, color_strength=.48, expressive=True)
+        phrased = match_phrase_dynamics(rebuilt, vocal, reference, SR)
+        focused = restore_vowel_projection(phrased, vocal, reference, SR, expressive=True)
+        versions = (focused, pronounced, forward, phrased, rebuilt)
+    else:
+        smoothed = smooth_vowel_cycles(vocal, vocal, reference, SR)
+        colored = match_vowel_color(smoothed, vocal, reference, SR)
+        restored = restore_vowels(colored, vocal, reference, SR)
+        focused = tame_consonant_noise(restored, vocal, SR)
+        versions = (focused, restored, colored, smoothed, vocal)
+    for version in versions:
+        if rebuild_from_reference and not voice.improves(version):
+            continue
         if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
             continue
         mixed = mix_edited_segment(original_mix, version, backing)
         gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
-        if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer):
+        if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer,
+                                 accompaniment=accompaniment):
             return version
     return None
 
@@ -555,27 +681,31 @@ def render_worker(d,lyrics):
     last_failure = None
     applied_lyrics = list(lyrics)
     for i,(index,new) in enumerate(changes):
+        new = new.strip()
         seg = segments[index]
         a=max(0,round(seg['start']*SR));b=min(len(vocal),len(edited),round(seg['end']*SR));n=b-a
         if n<=0: continue
         backing = fit(inst[a:b], n)
         old=vocal[a:b]; update(d,progress=10+int(80*i/max(1,len(changes))),message=f'변경 구간 {i+1}/{len(changes)} 합성 중')
-        source_language = 'ko' if HANGUL.search(seg['text']) else s.get('language')
-        language = lyric_language(new, source_language)
+        source_language, language = edit_languages(seg['text'], new, s.get('language'))
+        song_peak = 0.
+        if new and (SINGER_MODELS or language == 'ko'):
+            song_peak = max(float(edited.max()), float(-edited.min()))
         replacement = None
         used_guide = False
         used_singer = []
         continuous_guides = []
         recorded_guides = []
         timed_guides = []
-        if new and GUIDE_MODELS and (language == 'ko' or (language == 'en' and source_language == 'ko')):
+        if new and has_pronunciation_guide(source_language, language):
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 발음 보정 중')
             with tempfile.TemporaryDirectory(dir=d) as td:
                 replacement = guided_vocals(old, new, seg['text'], language, Path(td), backing,
                                             edited[a:b], on_singer=lambda: used_singer.append(index + 1),
                                             on_continuous=continuous_guides.append if SINGER_MODELS else None,
                                             on_recorded=recorded_guides.append if SINGER_MODELS else None,
-                                            on_timed=timed_guides.append if SINGER_MODELS else None)
+                                            on_timed=timed_guides.append if SINGER_MODELS else None,
+                                            song_peak=song_peak)
             if replacement is None and recorded_guides:
                 replacement = recorded_guides[0]
             if replacement is not None:
@@ -595,6 +725,12 @@ def render_worker(d,lyrics):
                 if failure:
                     last_failure = failure
                 continue
+        elif replacement is None and not continuous_guides and new and (
+                language == 'ko' or not (MODEL / 'infer_api.py').is_file()):
+            failed_segments.append(index + 1)
+            applied_lyrics[index] = seg['text']
+            last_failure = '한국어 수정 가사 확인 실패' if language == 'ko' else '수정 가사를 합성하지 못했습니다'
+            continue
         elif replacement is None and not continuous_guides and new:
             with tempfile.TemporaryDirectory(dir=d) as td:
                 td=Path(td); ref=td/'ref.wav'; out=td/'out.wav'; decoded=td/'decoded.wav';sf.write(ref,old,SR,subtype='FLOAT')
@@ -610,7 +746,6 @@ def render_worker(d,lyrics):
             replacement=np.zeros_like(old)
         if SINGER_MODELS and new:
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 원곡 가수 음색으로 변환 중')
-            song_peak = max(float(edited.max()), float(-edited.min()))
             recorded = balance_guided_vocals(recorded_guides[0], backing) if recorded_guides else None
             conversion_guides = [guide for guide in (*continuous_guides, replacement) if guide is not None]
             for guide in conversion_guides:
@@ -632,6 +767,14 @@ def render_worker(d,lyrics):
                     used_guide = True
             elif replacement is not None:
                 converted_segments.append(index + 1)
+            if replacement is None and language == 'ko' and used_guide and conversion_guides:
+                with tempfile.TemporaryDirectory(dir=d) as td:
+                    replacement = recover_recorded_vocal(
+                        conversion_guides[0], old, backing, edited[a:b], Path(td), new, seg['text'], language,
+                        song_peak, rebuild_from_reference=True,
+                    )
+                if replacement is not None:
+                    recorded_fallback_segments.append(index + 1)
             if replacement is None:
                 failed_segments.append(index + 1)
                 applied_lyrics[index] = seg['text']
@@ -641,7 +784,7 @@ def render_worker(d,lyrics):
             guided_segments.append(index + 1)
             singer_segments.extend(used_singer)
         mixed = mix_edited_segment(edited[a:b], replacement, backing)
-        if SINGER_MODELS and new:
+        if new and (SINGER_MODELS or (language == 'ko' and used_guide)):
             checked_gain = wav_gain(max(song_peak, float(np.max(np.abs(mixed)))))
             export_checks[index] = (checked_gain, a, b, language, edited[a:b].copy())
         edited[a:b] = mixed
@@ -654,7 +797,9 @@ def render_worker(d,lyrics):
             for index, (gain, a, b, language, original_mix) in list(export_checks.items()):
                 if gain == peak_gain:
                     continue
-                if exported_line_matches(edited[a:b], peak_gain, Path(td), lyrics[index], language):
+                accompaniment = korean_accompaniment(original_mix, fit(inst[a:b], b - a), language)
+                if exported_line_matches(edited[a:b], peak_gain, Path(td), lyrics[index], language,
+                                         accompaniment=accompaniment):
                     export_checks[index] = (peak_gain, a, b, language, original_mix)
                     continue
                 edited[a:b] = original_mix
