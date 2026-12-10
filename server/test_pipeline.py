@@ -10,6 +10,22 @@ from korean_guide import english_parts
 from rhythm import articulate_timing, snap_onsets
 
 class Pipeline(unittest.TestCase):
+    def test_overlap_retains_period_and_varies_the_sustained_vowel(self):
+        from phrase_detail import overlap_vowel_cycles
+
+        source_clock = np.linspace(-30, 0, 4801)
+        clock = np.arange(8000) / 120
+        shape = lambda phase, tone: .1 * (np.sin(2 * np.pi * phase) + tone * np.cos(4 * np.pi * phase))
+        natural = np.repeat(shape(source_clock, .27 + .15 * np.sin(source_clock / 5))[:, None], 2, axis=1)
+        template = np.repeat(shape(clock, .22)[:, None], 2, axis=1)
+        result = overlap_vowel_cycles(clock, source_clock, natural, template)
+
+        np.testing.assert_array_equal(result[0], template[0])
+        self.assertGreater(float(np.max(abs(result - template))), .005)
+        left, right = result[3000:-120, 0], result[3120:, 0]
+        self.assertGreater(float(np.corrcoef(left, right)[0, 1]), .98)
+        self.assertIs(overlap_vowel_cycles(clock, source_clock[-500:], natural[-500:], template), template)
+
     def test_sustained_color_varies_only_during_the_extended_vowel(self):
         from edge_detail import vary_held_vowel
 

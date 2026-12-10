@@ -637,6 +637,12 @@ def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backi
                 last = version[part]
                 held, end = sustain_final_vowel(last, guide[part], reference[part], SR, varied=True)
                 if held is not last:
+                    overlap, _ = sustain_final_vowel(last, guide[part], reference[part], SR,
+                                                     varied=True, cycle_overlap=True)
+                    if not np.array_equal(overlap, held):
+                        extended = version.copy()
+                        extended[part] = overlap
+                        yield f'{label}/overlapping-final-vowel', extended, (part.start or 0) + end
                     adjusted = version.copy()
                     adjusted[part] = held
                     yield f'{label}/varying-final-vowel', adjusted, (part.start or 0) + end
