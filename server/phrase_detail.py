@@ -11,7 +11,7 @@ def ends_in_open_hangul(text):
     return bool(last and '가' <= last <= '힣' and (ord(last) - ord('가')) % 28 == 0)
 
 
-def sustain_final_vowel(vocal, guide, reference, rate):
+def sustain_final_vowel(vocal, guide, reference, rate, *, varied=False):
     """Hold the existing final vowel until its matching recorded note ends."""
     if len(vocal) < rate // 2:
         return vocal, len(vocal)
@@ -78,6 +78,9 @@ def sustain_final_vowel(vocal, guide, reference, rate):
     exit = np.sin(.5 * np.pi * np.minimum((len(clock) / rate - clock) / .050, 1.)) ** 2
     result = vocal.copy()
     result[begin:finish] += entry[:, None] * (held * exit[:, None] - vocal[begin:finish])
+    if varied:
+        from edge_detail import vary_held_vowel
+        result = vary_held_vowel(result, rate, ticks[start], begin / rate, finish / rate)
 
     # The selected edit can include the beginning of the next note.
     # Finish the mix fade in the intervening rest if that note is distinct.

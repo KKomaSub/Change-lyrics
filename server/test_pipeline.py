@@ -10,6 +10,38 @@ from korean_guide import english_parts
 from rhythm import articulate_timing, snap_onsets
 
 class Pipeline(unittest.TestCase):
+    def test_sustained_color_varies_only_during_the_extended_vowel(self):
+        from edge_detail import vary_held_vowel
+
+        rate = main.SR
+        time = np.arange(rate) / rate
+        contour = np.where(time < .4, .2 + .8 * np.clip((time - .32) / .08, 0, 1), .4)
+        voice = .17 * (np.sin(2 * np.pi * 420 * time) + contour * np.sin(2 * np.pi * 2100 * time))
+        voice = np.tile(voice[:, None], (1, 2)).astype('float32')
+        result = vary_held_vowel(voice, rate, .315, .4, .86)
+
+        np.testing.assert_array_equal(voice[:round(.4 * rate)], result[:round(.4 * rate)])
+        np.testing.assert_array_equal(voice[round(.86 * rate):], result[round(.86 * rate):])
+        self.assertGreater(float(np.max(abs(voice - result))), .002)
+
+    def test_english_attack_taper_preserves_samples_outside_opening(self):
+        from edge_detail import soften_opening_attack
+
+        rate = main.SR
+        time = np.arange(rate) / rate
+        ticks = np.arange(0, 1.005, .005)
+        notes = np.where((ticks >= .090) & (ticks < .92), 295., 0.)
+        tone = np.sin(2 * np.pi * 295 * time)[:, None].repeat(2, axis=1)
+        guide = tone * (.12 * np.clip((time - .075) / .036, 0, 1))[:, None]
+        voice = guide * (1. + 1.7 * np.exp(-.5 * ((time - .094) / .009) ** 2))[:, None]
+        with patch('edge_detail.fundamental', return_value=(notes, ticks)):
+            result = soften_opening_attack(voice, guide, rate)
+
+        self.assertLess(float(np.max(abs(result[round(.084 * rate):round(.109 * rate)]))),
+                        float(np.max(abs(voice[round(.084 * rate):round(.109 * rate)]))))
+        np.testing.assert_array_equal(voice[:round(.071 * rate)], result[:round(.071 * rate)])
+        np.testing.assert_array_equal(voice[round(.135 * rate):], result[round(.135 * rate):])
+
     def test_final_open_hangul_vowel_reaches_its_note_without_covering_next_entrance(self):
         from phrase_detail import ends_in_open_hangul, sustain_final_vowel
 

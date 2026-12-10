@@ -607,6 +607,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 
 def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backing, song_peak,
                          work, wanted, original_text, language, recognizer):
+    from edge_detail import soften_opening_attack
     from harmonic_vocal import match_phrase_dynamics, rebuild_clean_vocal, restore_vowel_projection
     from phrase_detail import ends_in_open_hangul, retain_vowel_resonance, sustain_final_vowel
 
@@ -634,14 +635,25 @@ def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backi
             if language == 'ko' and ends_in_open_hangul(wanted):
                 part = checks[-1][0]
                 last = version[part]
-                held, end = sustain_final_vowel(last, guide[part], reference[part], SR)
+                held, end = sustain_final_vowel(last, guide[part], reference[part], SR, varied=True)
                 if held is not last:
+                    adjusted = version.copy()
+                    adjusted[part] = held
+                    yield f'{label}/varying-final-vowel', adjusted, (part.start or 0) + end
+                    held, end = sustain_final_vowel(last, guide[part], reference[part], SR)
                     adjusted = version.copy()
                     adjusted[part] = held
                     yield f'{label}/final-vowel', adjusted, (part.start or 0) + end
             elif language == 'en':
                 adjusted = np.concatenate([retain_vowel_resonance(version[part], guide[part], SR)
                                            for part, _, _ in checks])
+                if re.match(r'^\s*i\s', wanted, re.IGNORECASE):
+                    first = checks[0][0]
+                    shaped = soften_opening_attack(adjusted[first], guide[first], SR)
+                    if not np.array_equal(shaped, adjusted[first]):
+                        opening = adjusted.copy()
+                        opening[first] = shaped
+                        yield f'{label}/vowel-resonance/opening', opening, len(version)
                 if not np.array_equal(adjusted, version):
                     yield f'{label}/vowel-resonance', adjusted, len(version)
             yield label, version, len(version)
