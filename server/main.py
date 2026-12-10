@@ -239,10 +239,20 @@ def contextual_audio(vocal, segments, index, start, end, new_text, work_dir):
     sf.write(source, vocal[left:right], SR, subtype='FLOAT')
     return source, ((start - left) / SR, (end - left) / SR), '\n'.join(lines)
 
-def prepare_vocals(output, work_dir, original, offset=0, *, match_reference_level=False):
-    decoded = work_dir / 'decoded.wav'
-    decode(output, decoded)
-    samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
+def prepare_vocals(output, work_dir, original, offset=0, *, match_reference_level=False, native_wave=False):
+    if native_wave:
+        from math import gcd
+        from scipy.signal import resample_poly
+
+        samples, rate = sf.read(output, dtype='float32', always_2d=True)
+        factor = gcd(SR, rate)
+        samples = resample_poly(samples, SR // factor, rate // factor, axis=0)
+        if samples.shape[1] == 1:
+            samples = np.repeat(samples, original.shape[1], axis=1)
+    else:
+        decoded = work_dir / 'decoded.wav'
+        decode(output, decoded)
+        samples, _ = sf.read(decoded, dtype='float32', always_2d=True)
     candidate = samples[offset:offset + len(original)]
     if len(candidate) < len(original) * .95 or not np.all(np.isfinite(candidate)):
         return None
@@ -311,29 +321,33 @@ def choose_english_guide(paths, work_dir, original, backing, wanted, original_te
 
 def choose_korean_guide(output, original, backing, original_mix, wanted, original_text, *, converting,
                         song_peak):
-    from harmonic_vocal import match_diction_level
+    from harmonic_vocal import match_diction_level, transfer_color
     from korean_guide import KOREAN_TAKES
 
     recognizer = load_transcriber(DEVICE)
     for kind in KOREAN_TAKES:
         for path in sorted(output.parent.glob(f'{output.stem}-{kind}-*.wav')):
-            candidate = prepare_vocals(path, output.parent, original, match_reference_level=True)
+            candidate = prepare_vocals(path, output.parent, original, match_reference_level=True,
+                                       native_wave=True)
             if candidate is None:
                 continue
             if score_vocals(candidate, output.parent, wanted, original_text, 'ko', recognizer=recognizer) != 1.0:
                 continue
-            if converting or backing is None:
+            if backing is None:
                 return candidate
+            balanced = balance_guided_vocals(candidate, backing)
+            if converting:
+                return balanced
             source = original_mix if original_mix is not None else original + backing
             accompaniment = korean_accompaniment(source, backing, 'ko')
-            forward = match_diction_level(candidate, original, SR)
-            for version in (forward, candidate):
-                leveled = balance_guided_vocals(version, backing)
-                mixed = mix_edited_segment(source, leveled, backing)
+            forward = match_diction_level(balanced, original, SR)
+            colored = transfer_color(forward, original, balanced, SR, strength=.20)
+            for version in (colored, forward, balanced):
+                mixed = mix_edited_segment(source, version, backing)
                 gain = wav_gain(max(song_peak, float(abs(mixed).max())))
                 if exported_line_matches(mixed, gain, output.parent, wanted, 'ko', recognizer=recognizer,
                                          accompaniment=accompaniment):
-                    if score_vocals(leveled, output.parent, wanted, original_text, 'ko',
+                    if score_vocals(version, output.parent, wanted, original_text, 'ko',
                                     recognizer=recognizer) == 1.0:
                         return version
     return None
@@ -709,7 +723,8 @@ def render_worker(d,lyrics):
             if replacement is None and recorded_guides:
                 replacement = recorded_guides[0]
             if replacement is not None:
-                replacement = balance_guided_vocals(replacement, backing)
+                if language != 'ko':
+                    replacement = balance_guided_vocals(replacement, backing)
                 used_guide = True
         if replacement is None and not continuous_guides and new and editor is not None:
             def on_retry():
