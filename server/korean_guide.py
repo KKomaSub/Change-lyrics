@@ -180,7 +180,7 @@ def trim_waveform_guide(guide):
 
 
 def waveform_melody(guide, original_pitch, length, world, preserve_consonants, anchors=None,
-                    articulate_words=False):
+                    articulate_words=False, *, native_korean=False):
     from parselmouth import Sound
     from parselmouth.praat import call
     from scipy.ndimage import binary_closing, gaussian_filter1d
@@ -227,7 +227,8 @@ def waveform_melody(guide, original_pitch, length, world, preserve_consonants, a
         new_time = PchipInterpolator(source, destination)(source_time)
         if articulate_words:
             from rhythm import articulate_timing
-            new_time = articulate_timing(source_time, f0 > 0, source, destination, new_time)
+            new_time = articulate_timing(source_time, f0 > 0, source, destination, new_time,
+                                         native_korean=native_korean)
         stretch = np.maximum(.25, np.gradient(new_time, source_time))
     target_pitch = np.interp(start + new_time / frame_duration, notes, original_pitch[notes])
     call(pitch, "Remove points between", 0, source_time[-1])
@@ -276,7 +277,7 @@ def follow_melody(analysis, original_pitch, length, world):
     return result
 
 
-KOREAN_TAKES = ("native-timed", "native-wave", "native-spectrum")
+KOREAN_TAKES = ("native-consonants", "native-timed", "native-wave", "native-spectrum")
 
 
 def native_korean_takes(guides, reference, notes, output, original, wanted, world):
@@ -293,6 +294,11 @@ def native_korean_takes(guides, reference, notes, output, original, wanted, worl
         if aligner is not None:
             anchors = rhythm_anchors(reference, trimmed, original, wanted, RATE, FRAME, "ko", model=aligner)
             if anchors is not None:
+                native = waveform_melody(guide, notes, length, world, True, anchors=anchors,
+                                         articulate_words=True, native_korean=True)
+                if native is not None:
+                    sf.write(output.with_stem(f"{output.stem}-native-consonants-{number}"), native, RATE,
+                             subtype="FLOAT")
                 timed = waveform_melody(guide, notes, length, world, True, anchors=anchors,
                                         articulate_words=True)
                 if timed is not None:

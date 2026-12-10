@@ -27,7 +27,68 @@ def expressive_pitch(guide, reference, shared):
     return np.where(voiced, np.exp(contour), 0.)
 
 
-def reconstruct_vowels(guide, reference, rate, *, expressive=False):
+def align_rebuilt_edges(synthetic, guide, blend, pitch, times, rate):
+    """Match phase only at joins where the blend introduces a pitch jump."""
+    edges = np.flatnonzero(np.diff(blend >= .5)) + 1
+    if not len(edges):
+        return synthetic
+    preview = guide + blend * (synthetic - guide)
+    measured, ticks = fundamental(preview[:, None], rate)
+    intended = np.interp(ticks, times, pitch)
+    voiced = (measured[1:] > 65) & (measured[:-1] > 65) & (intended[1:] > 65) & (intended[:-1] > 65)
+    intended_steps = 1200 * np.diff(np.log2(np.maximum(intended, 65)))
+    measured_steps = 1200 * np.diff(np.log2(np.maximum(measured, 65)))
+    unstable = voiced & (abs(measured_steps - intended_steps) > 150) & (abs(intended_steps) < 80)
+    if not unstable.any():
+        return synthetic
+
+    faults = ticks[1:][unstable]
+    shifts = np.zeros(len(guide))
+    low_guide = gaussian_filter1d(guide, .0002 * rate)
+    low_synthetic = gaussian_filter1d(synthetic, .0002 * rate)
+    radius = round(.025 * rate)
+    for edge in edges:
+        if not np.any(abs(faults - edge / rate) < .017):
+            continue
+        rising = blend[edge] > blend[edge - 1]
+        center = edge + round(.005 * rate) * (1 if rising else -1)
+        note = np.interp(center / rate, times, pitch)
+        if note < 65:
+            continue
+        period = round(rate / note)
+        half = max(2, period // 2)
+        left, right = center - 2 * period, center + 2 * period
+        if left - half < 0 or right + half > len(guide):
+            continue
+        target = low_guide[left:right]
+        target_level = np.linalg.norm(target)
+        if target_level < .008 * np.sqrt(len(target)):
+            continue
+        template = low_synthetic[left - half:right + half]
+        windows = np.lib.stride_tricks.sliding_window_view(template, len(target))
+        affinity = (windows @ target) / np.maximum(np.linalg.norm(windows, axis=1) * target_level, 1e-7)
+        best = int(np.argmax(affinity))
+        if affinity[half] > .22 or affinity[best] < .55 or affinity[best] - affinity[half] < .43:
+            continue
+        neighborhood = slice(max(0, edge - radius), min(len(synthetic), edge + radius + 1))
+        distance = (np.arange(neighborhood.start, neighborhood.stop) - edge) / radius
+        shifts[neighborhood] += (best - half) * np.cos(np.pi * .5 * distance) ** 2
+
+    if not shifts.any():
+        return synthetic
+    clock = np.arange(len(synthetic))
+    aligned = np.interp(clock + shifts, clock, synthetic)
+    blended = guide + blend * (aligned - guide)
+    # Matching phase changes the crossover's loudness. Smooth that change
+    # locally and keep the unmixed consonants at their original level.
+    before = np.sqrt(gaussian_filter1d(preview ** 2, .013 * rate) + 1e-7)
+    after = np.sqrt(gaussian_filter1d(blended ** 2, .0035 * rate) + 1e-7)
+    gain = np.clip(before / after, .62, 1.18)
+    mask = gaussian_filter1d((abs(shifts) > .15).astype(float), .0035 * rate)
+    return aligned + (gain - 1.) * mask * blended / np.maximum(.25, blend)
+
+
+def reconstruct_vowels(guide, reference, rate, *, expressive=False, align_edges=False):
     import pyworld
 
     if len(guide) < rate // 3:
@@ -85,6 +146,8 @@ def reconstruct_vowels(guide, reference, rate, *, expressive=False):
     wet = np.clip(1.6 * gaussian_filter1d(voiced.astype(float), 1.35) - .6, 0, 1)
     blend = np.interp(np.arange(length) / sample_rate, times, wet)
     # The pronunciation track supplies the unvoiced consonants.
+    if align_edges:
+        synth = align_rebuilt_edges(synth, pronunciation, blend, pitch, times, sample_rate)
     synth = pronunciation + blend * (synth - pronunciation)
     output = resample_poly(synth, down, up)
     output = np.pad(output[:len(guide)], (0, max(0, len(guide) - len(output))))
@@ -120,8 +183,9 @@ def match_diction_level(vocal, reference, rate):
     return (vocal + (boost - 1.) * detail).astype(vocal.dtype)
 
 
-def rebuild_clean_vocal(guide, reference, verified, rate, *, color_strength=.4, expressive=False):
-    reconstructed = reconstruct_vowels(guide, reference, rate, expressive=expressive)
+def rebuild_clean_vocal(guide, reference, verified, rate, *, color_strength=.4, expressive=False,
+                        align_edges=False):
+    reconstructed = reconstruct_vowels(guide, reference, rate, expressive=expressive, align_edges=align_edges)
     if reconstructed is None:
         return verified
     reconstructed = tame_consonant_noise(reconstructed, guide, rate)

@@ -123,7 +123,7 @@ def rhythm_anchors(reference, guide, original, wanted, sample_rate, hop, languag
     return guide_starts[1:], target
 
 
-def articulate_timing(seconds, voiced, source, destination, smooth_mapping):
+def articulate_timing(seconds, voiced, source, destination, smooth_mapping, *, native_korean=False):
     """Give held vowels more of each beat while keeping the word anchors."""
     from scipy.integrate import cumulative_trapezoid
     from scipy.ndimage import binary_closing, distance_transform_edt, gaussian_filter1d
@@ -132,6 +132,7 @@ def articulate_timing(seconds, voiced, source, destination, smooth_mapping):
     distance = distance_transform_edt(np.r_[False, voiced, False])[1:-1]
     vowel = gaussian_filter1d(np.clip((distance - 1) / 3, 0, 1), 1.4)
     mapping = np.empty_like(seconds)
+    consonant_limit, smooth_share = (1.18, .17) if native_korean else (1.3, .30)
 
     for left, right, entry, exit in zip(source[:-1], source[1:], destination[:-1], destination[1:]):
         inside = (seconds >= left) & (seconds <= right)
@@ -139,11 +140,11 @@ def articulate_timing(seconds, voiced, source, destination, smooth_mapping):
         core = np.interp(ticks, seconds, vowel)
         area = cumulative_trapezoid(core, ticks, initial=0)
         ratio = (exit - entry) / (right - left)
-        base = min(ratio, 1.3)
+        base = min(ratio, consonant_limit)
         if area[-1] < .012:
             mapped = entry + ratio * (ticks - left)
         else:
             remaining = exit - entry - base * (right - left)
             mapped = entry + base * (ticks - left) + remaining * area / area[-1]
         mapping[inside] = np.interp(seconds[inside], ticks, mapped)
-    return .30 * smooth_mapping + .70 * mapping
+    return smooth_share * smooth_mapping + (1 - smooth_share) * mapping

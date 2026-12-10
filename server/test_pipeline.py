@@ -151,6 +151,27 @@ class Pipeline(unittest.TestCase):
         np.testing.assert_allclose(result[23:65], reference[23:65], rtol=.004)
         self.assertTrue(np.all(result[111:119] == 0))
 
+    def test_phase_alignment_corrects_cancellation_only_near_a_bad_voiced_join(self):
+        from harmonic_vocal import align_rebuilt_edges
+
+        rate = 24000
+        time = np.arange(rate) / rate
+        guide = .15 * np.sin(2 * np.pi * 220 * time)
+        synthetic = -guide
+        blend = np.clip((time - .44) / .020, 0., 1.)
+        ticks = np.arange(201) * .005
+        intended = np.full_like(ticks, 220.)
+        unstable = intended.copy()
+        unstable[90] = 320.
+        preview = guide + blend * (synthetic - guide)
+        with patch('harmonic_vocal.fundamental', return_value=(unstable, ticks)):
+            aligned = align_rebuilt_edges(synthetic, guide, blend, intended, ticks, rate)
+        result = guide + blend * (aligned - guide)
+        affected = slice(round(.447 * rate), round(.453 * rate))
+        self.assertGreater(np.linalg.norm(result[affected]), 2 * np.linalg.norm(preview[affected]))
+        np.testing.assert_array_equal(result[:round(.40 * rate)], preview[:round(.40 * rate)])
+        np.testing.assert_array_equal(result[round(.50 * rate):], preview[round(.50 * rate):])
+
     def test_korean_export_checks_the_rendered_lead_only_when_it_is_audible(self):
         time = np.arange(main.SR) / main.SR
         voice = (.2 * np.sin(2 * np.pi * 1900 * time))[:, None].repeat(2, axis=1)
@@ -482,26 +503,26 @@ class Pipeline(unittest.TestCase):
         self.assertAlmostEqual(edited[high] / (original[high] * level), 1., delta=.005)
         np.testing.assert_allclose(result[unvoiced], vocal[unvoiced] * level, atol=1e-6)
 
-    def test_louder_second_edit_rechecks_first_at_export_volume(self):
+    def test_louder_second_edit_keeps_the_first_edit_and_unmodified_audio_at_source_level(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            vocal = np.full((2 * main.SR, 2), .1, dtype='float32')
-            for name, audio in [('original', vocal), ('vocals', vocal), ('instrumental', vocal * 0)]:
+            vocal = np.full((3 * main.SR, 2), .1, dtype='float32')
+            backing = np.full_like(vocal, .25)
+            for name, audio in [('original', vocal + backing), ('vocals', vocal), ('instrumental', backing)]:
                 sf.write(folder / (name + '.wav'), audio, main.SR, subtype='FLOAT')
-            segments = [{'start': i, 'end': i + 1, 'text': '원곡'} for i in range(2)]
+            segments = [{'start': i, 'end': i + 1, 'text': '원곡'} for i in range(3)]
             main.update(folder, mode='mix', state='ready', language='ko', segments=segments)
             phrase = vocal[:main.SR]
             with patch.object(main, 'SINGER_MODELS', 'ready'), patch.object(main, 'GUIDE_MODELS', 'ready'), \
                     patch.object(main, 'guided_vocals', return_value=phrase), \
-                    patch.object(main, 'convert_sung_line', side_effect=[(phrase * 2, None), (phrase * 20, None)]), \
-                    patch.object(main, 'exported_line_matches', return_value=False) as check:
-                main.render_worker(folder, ['first', 'second'])
-            check.assert_called_once()
-            self.assertEqual(check.call_args.args[3], 'first')
-            self.assertEqual(main.state(folder)['applied_lyrics'], ['원곡', 'second'])
-            self.assertEqual(main.state(folder)['converted_segments'], [2])
+                    patch.object(main, 'convert_sung_line', side_effect=[(phrase * 2, None), (phrase * 20, None)]):
+                main.render_worker(folder, ['first', 'second', '원곡'])
+            self.assertEqual(main.state(folder)['applied_lyrics'], ['first', 'second', '원곡'])
+            self.assertEqual(main.state(folder)['converted_segments'], [1, 2])
             result, _ = sf.read(folder / 'result.wav')
-            np.testing.assert_allclose(result[:main.SR], phrase * .49, atol=4e-5)
+            np.testing.assert_allclose(result[main.SR // 2], .45, atol=4e-5)
+            self.assertLess(abs(result).max(), 1.)
+            np.testing.assert_allclose(result[2 * main.SR:], .35, atol=4e-5)
 
     def test_recorded_vowels_preserve_stereo_length_and_skip_unrelated_notes(self):
         try:
