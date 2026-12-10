@@ -10,6 +10,29 @@ from korean_guide import english_parts
 from rhythm import articulate_timing, snap_onsets
 
 class Pipeline(unittest.TestCase):
+    def test_final_open_hangul_vowel_reaches_its_note_without_covering_next_entrance(self):
+        from phrase_detail import ends_in_open_hangul, sustain_final_vowel
+
+        rate = main.SR
+        time = np.arange(2 * rate) / rate
+        ticks = np.arange(0, 2, .005)
+        sung_pitch = np.where((ticks >= .90) & (ticks < 1.40), 220, 0)
+        reference_pitch = np.where((ticks >= .90) & (ticks < 1.80), 220, 0)
+        reference_pitch[ticks >= 1.87] = 330
+        note = .1 * np.sin(2 * np.pi * 220 * time)
+        vocal = np.tile((note * ((time >= .90) & (time < 1.40)))[:, None], (1, 2))
+        reference = np.tile((note * ((time >= .90) & (time < 1.80)))[:, None], (1, 2))
+        with patch('phrase_detail.fundamental', side_effect=[(sung_pitch, ticks),
+                   (reference_pitch, ticks), (sung_pitch, ticks)]):
+            result, end = sustain_final_vowel(vocal, vocal, reference, rate)
+
+        self.assertTrue(ends_in_open_hangul('갈게!'))
+        self.assertFalse(ends_in_open_hangul('늦게 가면'))
+        np.testing.assert_array_equal(result[:round(1.37 * rate)], vocal[:round(1.37 * rate)])
+        self.assertGreater(np.sqrt(np.mean(result[round(1.50 * rate):round(1.70 * rate)] ** 2)), .04)
+        np.testing.assert_array_equal(result[round(1.80 * rate):], vocal[round(1.80 * rate):])
+        self.assertAlmostEqual(end / rate, 1.865, delta=1 / rate)
+
     def test_mix_untouched_and_delete(self):
         d=main.ROOT/'fixture';d.mkdir()
         n=main.SR*2; t=np.arange(n)/main.SR

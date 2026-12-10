@@ -608,7 +608,7 @@ def convert_sung_line(guide, vocals, start, stop, backing, original_mix, wanted,
 def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backing, song_peak,
                          work, wanted, original_text, language, recognizer):
     from harmonic_vocal import match_phrase_dynamics, rebuild_clean_vocal, restore_vowel_projection
-    accompaniment = korean_accompaniment(original_mix, backing, language)
+    from phrase_detail import ends_in_open_hangul, retain_vowel_resonance, sustain_final_vowel
 
     def shape(part, expressive, *, align_edges=False):
         aligned, original, tone = guide[part], reference[part], verified[part]
@@ -629,17 +629,37 @@ def verify_rebuilt_vocal(guide, reference, verified, checks, original_mix, backi
                                          for part, _, _ in checks])
         yield 'reconstructed', candidate
 
-    for label, version in candidates():
+    def detailed_candidates():
+        for label, version in candidates():
+            if language == 'ko' and ends_in_open_hangul(wanted):
+                part = checks[-1][0]
+                last = version[part]
+                held, end = sustain_final_vowel(last, guide[part], reference[part], SR)
+                if held is not last:
+                    adjusted = version.copy()
+                    adjusted[part] = held
+                    yield f'{label}/final-vowel', adjusted, (part.start or 0) + end
+            elif language == 'en':
+                adjusted = np.concatenate([retain_vowel_resonance(version[part], guide[part], SR)
+                                           for part, _, _ in checks])
+                if not np.array_equal(adjusted, version):
+                    yield f'{label}/vowel-resonance', adjusted, len(version)
+            yield label, version, len(version)
+
+    for label, version, limit in detailed_candidates():
         if not all(check.improves(version[part], others) for part, check, others in checks):
             continue
         if score_vocals(version, work, wanted, original_text, language, recognizer=recognizer) != 1.0:
             continue
-        mixed = mix_for_export(original_mix, version, backing, song_peak)
+        mixed = mix_for_export(original_mix[:limit], version[:limit], backing[:limit], song_peak)
         gain = wav_gain(song_peak)
+        accompaniment = korean_accompaniment(original_mix[:limit], backing[:limit], language)
         if exported_line_matches(mixed, gain, work, wanted, language, recognizer=recognizer,
                                  accompaniment=accompaniment):
             base = selected_take(work)
             selected_take(work, f'{base}/{label}' if base else label)
+            if limit < len(version):
+                (work / 'retained-tail-sample.txt').write_text(str(limit), encoding='utf-8')
             return version
     return verified
 
@@ -734,6 +754,7 @@ def render_worker(d,lyrics):
     converted_segments = []
     recorded_fallback_segments = []
     selected_takes = {}
+    retained_tail_samples = {}
     song_peak = float(np.max(np.abs(edited)))
     peak_gain = wav_gain(song_peak)
     last_failure = None
@@ -754,6 +775,7 @@ def render_worker(d,lyrics):
             continue
         replacement = None
         choice = None
+        edit_length = n
         used_guide = False
         used_singer = []
         continuous_guides = []
@@ -819,6 +841,9 @@ def render_worker(d,lyrics):
                         song_peak=song_peak, timed_guide=timed_guides[0] if timed_guides else None)
                     if replacement is not None:
                         choice = selected_take(Path(td)) or 'singer-conversion'
+                        retained = Path(td) / 'retained-tail-sample.txt'
+                        if retained.is_file():
+                            edit_length = int(retained.read_text(encoding='utf-8'))
                 if replacement is not None:
                     break
             if replacement is None and recorded is not None:
@@ -852,7 +877,11 @@ def render_worker(d,lyrics):
             guided_segments.append(index + 1)
             singer_segments.extend(used_singer)
         selected_takes[index + 1] = choice or ('guide' if used_guide else ('editor' if new else 'mute'))
-        edited[a:b] = mix_for_export(edited[a:b], replacement, backing, song_peak)
+        if edit_length < n:
+            retained_tail_samples[index + 1] = edit_length
+        limit = a + edit_length
+        edited[a:limit] = mix_for_export(edited[a:limit], replacement[:edit_length],
+                                         backing[:edit_length], song_peak)
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
     if peak_gain < 1:
         edited *= peak_gain
@@ -879,7 +908,7 @@ def render_worker(d,lyrics):
            applied_lyrics=applied_lyrics, failed_segments=failed_segments,
            guided_segments=guided_segments, singer_segments=singer_segments,
            converted_segments=converted_segments, recorded_fallback_segments=recorded_fallback_segments,
-           selected_takes=selected_takes)
+           selected_takes=selected_takes, retained_tail_samples=retained_tail_samples)
 
 @app.get('/jobs/{id}/result',dependencies=[Depends(auth)])
 def result(id:str):
