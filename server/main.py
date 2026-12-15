@@ -1,5 +1,5 @@
 """Single-user audio processing server. Run one uvicorn worker only."""
-import os, sys, json, uuid, hmac, threading, subprocess, tempfile, shutil, re
+import os, sys, json, uuid, hmac, threading, subprocess, tempfile, shutil, re, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from fastapi import FastAPI, Request, HTTPException, Depends
@@ -49,6 +49,9 @@ def guarded(d,fn,*args):
     try: fn(d,*args)
     except Exception as exc:
         print(repr(exc),file=sys.stderr,flush=True); update(d,state='error',message='처리 실패: '+str(exc)[:300])
+    finally:
+        if fn is render_worker:
+            experimental.close_workers()
 
 @app.post('/jobs',dependencies=[Depends(auth)])
 async def create(request:Request):
@@ -288,7 +291,7 @@ def prepare_vocals(output, work_dir, original, offset=0, *, match_reference_leve
         gain = min(gain, 1.8, .98 / np.max(np.abs(candidate)))
     return fit(candidate * gain, len(original))
 
-def score_vocals(candidate, work_dir, wanted, original_text, language, *, recognizer=None):
+def score_vocals(candidate, work_dir, wanted, original_text, language, *, recognizer=None, cached_original_rules=False):
     candidate_path = work_dir / 'candidate.wav'
     peak = np.max(np.abs(candidate))
     if peak > 1:
@@ -300,7 +303,8 @@ def score_vocals(candidate, work_dir, wanted, original_text, language, *, recogn
         else:
             heard_text = recognize_candidate(candidate_path, language, DEVICE)
     else:
-        heard_text = sung_transcript(recognizer, str(candidate_path), language, wanted)
+        heard_text = sung_transcript(recognizer, str(candidate_path), language,
+                                    None if cached_original_rules and language != 'ko' else wanted)
     return edit_match_score(heard_text, wanted, original_text)
 
 def checked_vocals(output, work_dir, original, wanted, original_text, language, offset=0):
@@ -740,13 +744,14 @@ def verified_ace_vocals(editor, vocal, segments, index, start, end,
             return candidate, None
     return None, failure
 
-def experimental_line(d, index, old, backing, original_mix, original_text, wanted, language, song_peak):
+def experimental_line(d, index, old, backing, original_mix, original_text, wanted, language, song_peak, cache):
     """Compare new local-model outputs; never silently accept a failed edit."""
     root = d / 'experimental' / f'{index + 1:04d}'
     root.mkdir(parents=True, exist_ok=True)
     ranked = []
     report = []
     guide = experimental.guide_path(index + 1)
+    reference_curve = None
     if ('soulx' in experimental.candidates() and guide is None and
             os.getenv('LYRIC_EXPERIMENTAL_LEGACY_GUIDE') == '1' and
             has_pronunciation_guide('ko' if HANGUL.search(original_text) else language, language)):
@@ -765,7 +770,18 @@ def experimental_line(d, index, old, backing, original_mix, original_text, wante
             result = {'engine': engine, 'seed': seed}
             report.append(result)
             try:
+                if experimental.memory_low():
+                    cache.pop('recognizer', None)
+                    experimental.close_workers()
+                update(d, message=f'{index + 1}번 구간 · {engine} 보컬 합성 (시도 {seed})')
+                started = time.monotonic()
                 out = experimental.generate(engine, old, SR, original_text, wanted, work, guide, seed)
+                result['synthesis_seconds'] = round(time.monotonic() - started, 3)
+                update(d, message=f'{index + 1}번 구간 · 음정 및 가사 검사')
+                started = time.monotonic()
+                if experimental.memory_low():
+                    experimental.close_workers()
+                    cache.pop('recognizer', None)
                 decoded = work / 'raw-44100.wav'
                 decode(out, decoded)
                 ratio = sf.info(decoded).frames / len(old)
@@ -783,22 +799,31 @@ def experimental_line(d, index, old, backing, original_mix, original_text, wante
                 if candidate is None:
                     result['error'] = 'Missing or invalid vocals'
                     continue
-                coverage, cents = experimental.pitch_quality(candidate, old, SR)
+                if reference_curve is None:
+                    reference_curve = experimental.pitch_curve(old, SR)
+                coverage, cents = experimental.pitch_quality(candidate, old, SR, reference_curve=reference_curve)
                 result['voiced_coverage'] = coverage
                 result['median_pitch_error_cents'] = cents if np.isfinite(cents) else None
                 if coverage < .75 or cents > 100:
                     result['error'] = 'Pitch or voiced coverage mismatch'
                     continue
-                lyric_score = score_vocals(candidate, work, wanted, original_text, language)
+                if (experimental.reuse_enabled() and 'recognizer' not in cache and
+                        not experimental.memory_low(2048)):
+                    cache['recognizer'] = load_transcriber(DEVICE)
+                recognizer = cache.get('recognizer')
+                lyric_score = score_vocals(candidate, work, wanted, original_text, language,
+                                           recognizer=recognizer, cached_original_rules=True)
                 result['lyric_score'] = float(lyric_score)
                 if lyric_score != 1.0:
                     result['error'] = 'Changed lyrics not verified'
                     continue
                 mixed = mix_for_export(original_mix, candidate, backing, song_peak)
                 if not exported_line_matches(mixed, wav_gain(song_peak), work, wanted, language,
+                                             recognizer=recognizer,
                                              accompaniment=korean_accompaniment(original_mix, backing, language)):
                     result['error'] = 'Lyrics not verified in final mix'
                     continue
+                result['validation_seconds'] = round(time.monotonic() - started, 3)
                 result['accepted'] = True
                 ranked.append((cents, -coverage, engine, seed, candidate))
                 break
@@ -836,6 +861,7 @@ def render_worker(d,lyrics):
     peak_gain = wav_gain(song_peak)
     last_failure = None
     applied_lyrics = list(lyrics)
+    experimental_cache = {}
     for i,(index,new) in enumerate(changes):
         new = new.strip()
         seg = segments[index]
@@ -852,7 +878,7 @@ def render_worker(d,lyrics):
             continue
         if new and experimental.mode():
             update(d, message=f'변경 구간 {i+1}/{len(changes)} 새 엔진 비교 중')
-            candidate, choice = experimental_line(d, index, old, backing, edited[a:b], seg['text'], new, language, song_peak)
+            candidate, choice = experimental_line(d, index, old, backing, edited[a:b], seg['text'], new, language, song_peak, experimental_cache)
             if candidate is None:
                 failed_segments.append(index + 1)
                 applied_lyrics[index] = seg['text']
