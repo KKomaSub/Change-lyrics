@@ -49,6 +49,11 @@ if [[ ! -f "$venv/.dependencies-ready" ]]; then
     "$venv/bin/python" -m pip install -r server/requirements.txt cmake ninja
     touch "$venv/.dependencies-ready"
 fi
+if [[ -n "${LYRIC_EXPERIMENTAL_ENGINE:-}" ]]; then
+    if ! "$venv/bin/python" -c 'import pyworld' >/dev/null 2>&1; then
+        "$venv/bin/python" -m pip install "pyworld==0.3.5"
+    fi
+fi
 if [[ ! -d "$cpp/.git" ]]; then
     git init "$cpp"
     git -C "$cpp" remote add origin https://github.com/ai-joe-git/acestep.cpp.git
