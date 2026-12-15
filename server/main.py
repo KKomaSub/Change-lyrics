@@ -7,6 +7,8 @@ from fastapi.responses import FileResponse
 import numpy as np
 import soundfile as sf
 
+import experimental_engines as experimental
+
 from synthesis import (
     HANGUL, SynthesisFailure, active_level, comparable_lyrics, edit_match_score,
     edit_vocals, find_editor, load_transcriber, lyric_language, recognize_candidate, sung_transcript,
@@ -104,7 +106,9 @@ def analyze_worker(d):
 @app.get('/healthz')
 def health():
     return {'service': 'lyric-edit-origin', 'singing_editor_installed': find_editor() is not None,
-            'singer_conversion_enabled': bool(SINGER_MODELS)}
+            'singer_conversion_enabled': bool(SINGER_MODELS),
+            'experimental_engine': experimental.mode(),
+            'experimental_configured_engines': experimental.candidates()}
 
 @app.get('/jobs/{id}',dependencies=[Depends(auth)])
 def get(id:str): return state(folder(id))
@@ -128,7 +132,9 @@ async def render(id:str,request:Request):
         changes=[(x,y) for x,y in zip(s['segments'],lyrics) if x['text'].strip()!=y.strip()]
         new_lines = [edit_languages(seg['text'], new, s.get('language')) for seg, new in changes if new.strip()]
         editor = find_editor()
-        if new_lines and editor is None:
+        if new_lines and experimental.mode() and not experimental.candidates():
+            raise HTTPException(503, '선택한 실험 엔진의 로컬 환경을 먼저 설치하세요.')
+        if new_lines and editor is None and not experimental.mode():
             unsupported = [(source, target) for source, target in new_lines
                            if not has_pronunciation_guide(source, target)]
             if any(target == 'ko' for _, target in unsupported):
@@ -734,6 +740,77 @@ def verified_ace_vocals(editor, vocal, segments, index, start, end,
             return candidate, None
     return None, failure
 
+def experimental_line(d, index, old, backing, original_mix, original_text, wanted, language, song_peak):
+    """Compare new local-model outputs; never silently accept a failed edit."""
+    root = d / 'experimental' / f'{index + 1:04d}'
+    root.mkdir(parents=True, exist_ok=True)
+    ranked = []
+    report = []
+    guide = experimental.guide_path(index + 1)
+    if ('soulx' in experimental.candidates() and guide is None and
+            os.getenv('LYRIC_EXPERIMENTAL_LEGACY_GUIDE') == '1' and
+            has_pronunciation_guide('ko' if HANGUL.search(original_text) else language, language)):
+        try:
+            with tempfile.TemporaryDirectory(dir=root) as td:
+                guide = guided_vocals(old, wanted, original_text, language, Path(td))
+        except Exception as exc:
+            report.append({'engine': 'legacy-guide', 'error': str(exc)[:500]})
+    for engine in experimental.candidates():
+        if engine == 'soulx' and guide is None:
+            report.append({'engine': engine, 'error': 'No rendered singing guide for this segment'})
+            continue
+        for seed in (42, 73):
+            work = root / f'{engine}-{seed}'
+            work.mkdir(exist_ok=True)
+            result = {'engine': engine, 'seed': seed}
+            report.append(result)
+            try:
+                out = experimental.generate(engine, old, SR, original_text, wanted, work, guide, seed)
+                decoded = work / 'raw-44100.wav'
+                decode(out, decoded)
+                ratio = sf.info(decoded).frames / len(old)
+                result['duration_ratio'] = ratio
+                if not .90 <= ratio <= 1.10:
+                    result['error'] = 'Duration mismatch'
+                    continue
+                if abs(ratio - 1) > .005:
+                    aligned = work / 'aligned.wav'
+                    run('ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', decoded,
+                        '-af', f'atempo={ratio:.8f}', '-c:a', 'pcm_f32le', aligned)
+                else:
+                    aligned = decoded
+                candidate = prepare_vocals(aligned, work, old, match_reference_level=True, native_wave=True)
+                if candidate is None:
+                    result['error'] = 'Missing or invalid vocals'
+                    continue
+                coverage, cents = experimental.pitch_quality(candidate, old, SR)
+                result['voiced_coverage'] = coverage
+                result['median_pitch_error_cents'] = cents if np.isfinite(cents) else None
+                if coverage < .75 or cents > 100:
+                    result['error'] = 'Pitch or voiced coverage mismatch'
+                    continue
+                lyric_score = score_vocals(candidate, work, wanted, original_text, language)
+                result['lyric_score'] = float(lyric_score)
+                if lyric_score != 1.0:
+                    result['error'] = 'Changed lyrics not verified'
+                    continue
+                mixed = mix_for_export(original_mix, candidate, backing, song_peak)
+                if not exported_line_matches(mixed, wav_gain(song_peak), work, wanted, language,
+                                             accompaniment=korean_accompaniment(original_mix, backing, language)):
+                    result['error'] = 'Lyrics not verified in final mix'
+                    continue
+                result['accepted'] = True
+                ranked.append((cents, -coverage, engine, seed, candidate))
+                break
+            except Exception as exc:
+                result['error'] = f'{type(exc).__name__}: {exc}'[:500]
+    (root / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+    if not ranked:
+        return None, None
+    cents, coverage, engine, seed, candidate = min(ranked, key=lambda x: x[:4])
+    return candidate, f'{engine}-{seed}'
+
+
 def render_worker(d,lyrics):
     s=state(d); update(d,state='rendering',progress=5,message='변경된 가사 비교')
     vocal,_=sf.read(d/'vocals.wav',dtype='float32',always_2d=True); inst,_=sf.read(d/'instrumental.wav',dtype='float32',always_2d=True)
@@ -772,6 +849,17 @@ def render_worker(d,lyrics):
             failed_segments.append(index + 1)
             applied_lyrics[index] = seg['text']
             last_failure = '반주 음량을 유지하면 WAV의 최대치를 초과합니다'
+            continue
+        if new and experimental.mode():
+            update(d, message=f'변경 구간 {i+1}/{len(changes)} 새 엔진 비교 중')
+            candidate, choice = experimental_line(d, index, old, backing, edited[a:b], seg['text'], new, language, song_peak)
+            if candidate is None:
+                failed_segments.append(index + 1)
+                applied_lyrics[index] = seg['text']
+                last_failure = '새 엔진 가사·음정 검증 실패 (experimental/ 구간별 report.json 참조)'
+                continue
+            selected_takes[index + 1] = choice
+            edited[a:b] = mix_for_export(edited[a:b], candidate, backing, song_peak)
             continue
         replacement = None
         choice = None
