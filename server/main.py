@@ -970,6 +970,11 @@ def render_worker(d,lyrics):
         limit = a + edit_length
         edited[a:limit] = mix_for_export(edited[a:limit], replacement[:edit_length],
                                          backing[:edit_length], song_peak)
+    if experimental.mode() and changes and len(failed_segments) == len(changes):
+        update(d, state='error', progress=100, message='모든 변경 구간 검증 실패 · 개사 결과 없음',
+               edited_lyrics=lyrics, applied_lyrics=applied_lyrics, failed_segments=failed_segments,
+               selected_takes=selected_takes)
+        return
     update(d,progress=95,message='원곡 반주와 합성 및 WAV 저장')
     if peak_gain < 1:
         edited *= peak_gain
