@@ -5,7 +5,7 @@ import shutil
 import sys
 from pathlib import Path
 
-def main():
+def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument("engine", choices=["vevo2","soulx"])
     p.add_argument("--repo", type=Path, required=True)
@@ -15,7 +15,7 @@ def main():
     p.add_argument("--target-text", type=Path)
     p.add_argument("--guide", type=Path)
     p.add_argument("--seed", type=int, default=42)
-    args=p.parse_args()
+    args=p.parse_args(argv)
     repo=args.repo.resolve()
     os.chdir(repo)
     sys.path.insert(0,str(repo))
@@ -29,7 +29,8 @@ def main():
         from models.svc.vevo2 import infer_vevo2_ar as vevo
         if args.original_text is None or args.target_text is None:
             p.error("Vevo2 requires both lyric text files")
-        vevo.inference_pipeline=vevo.load_inference_pipeline()
+        if getattr(vevo, 'inference_pipeline', None) is None:
+            vevo.inference_pipeline=vevo.load_inference_pipeline()
         vevo.vevo2_editing(tgt_text=args.target_text.read_text(encoding="utf-8"),
                            raw_wav_path=str(args.reference),
                            raw_text=args.original_text.read_text(encoding="utf-8"),
