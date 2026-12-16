@@ -853,25 +853,6 @@ def experimental_line(d, index, old, backing, original_mix, original_text, wante
                     break
                 result['error'] = 'No variant passed original quality thresholds'
             except Exception as exc:
-                        print(f'ASR cache unavailable: {exc}', file=sys.stderr, flush=True)
-                recognizer = cache.get('recognizer')
-                lyric_score = score_vocals(candidate, work, wanted, original_text, language,
-                                           recognizer=recognizer, cached_original_rules=True)
-                result['lyric_score'] = float(lyric_score)
-                if lyric_score != 1.0:
-                    result['error'] = 'Changed lyrics not verified'
-                    continue
-                mixed = mix_for_export(original_mix, candidate, backing, song_peak)
-                if not exported_line_matches(mixed, wav_gain(song_peak), work, wanted, language,
-                                             recognizer=recognizer,
-                                             accompaniment=korean_accompaniment(original_mix, backing, language)):
-                    result['error'] = 'Lyrics not verified in final mix'
-                    continue
-                result['validation_seconds'] = round(time.monotonic() - started, 3)
-                result['accepted'] = True
-                ranked.append((cents, -coverage, engine, seed, candidate))
-                break
-            except Exception as exc:
                 result['error'] = f'{type(exc).__name__}: {exc}'[:500]
     (root / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
     if not ranked:
