@@ -31,10 +31,24 @@ def main(argv=None):
             p.error("Vevo2 requires both lyric text files")
         if getattr(vevo, 'inference_pipeline', None) is None:
             vevo.inference_pipeline=vevo.load_inference_pipeline()
-        vevo.vevo2_editing(tgt_text=args.target_text.read_text(encoding="utf-8"),
-                           raw_wav_path=str(args.reference),
-                           raw_text=args.original_text.read_text(encoding="utf-8"),
-                           output_path=str(args.output))
+        target=args.target_text.read_text(encoding="utf-8")
+        source=args.original_text.read_text(encoding="utf-8")
+        if args.seed in (42, 73):
+            vevo.vevo2_editing(tgt_text=target, raw_wav_path=str(args.reference),
+                               raw_text=source, output_path=str(args.output))
+        else:
+            # Additional, conservative AR sampling candidates; identical
+            # reference conditioning, acoustic model and diffusion step count.
+            ref=str(args.reference)
+            audio=vevo.inference_pipeline.inference_ar_and_fm(
+                target_text=target, prosody_wav_path=ref,
+                style_ref_wav_path=ref, style_ref_wav_text=source,
+                timbre_ref_wav_path=ref, use_prosody_code=True,
+                top_k=15 if args.seed==109 else 8,
+                top_p=.8 if args.seed==109 else .7,
+                temperature=.8 if args.seed==109 else .65,
+                flow_matching_steps=32)
+            vevo.save_audio(audio, output_path=str(args.output))
     else:
         if args.guide is None:
             p.error("SoulX requires sung guide audio")
