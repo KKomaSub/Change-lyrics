@@ -196,3 +196,65 @@ def pitch_quality(candidate, reference, rate, *, reference_curve=None):
     coverage=float(both.sum()/voiced.sum())
     cents=float(np.median(np.abs(1200*np.log2(a[both]/b[both]))))
     return coverage,cents
+
+
+def align_small_offset(candidate, reference, rate, reference_curve):
+    """Conservative whole-phrase shift: no pitch change or interior resampling.
+
+    Only propose a shift when the original F0/voicing agreement improves
+    and essentially no signal energy is removed at the boundary.
+    """
+    a = pitch_curve(candidate, rate)
+    b = reference_curve
+    size = min(len(a), len(b))
+    a, b = a[:size], b[:size]
+    if size < 20 or np.count_nonzero(b) < 10:
+        return None, 0
+    def quality(curve):
+        v = b > 0
+        both = v & (curve > 0)
+        if both.sum() < 5:
+            return float("inf"), 0.
+        coverage = both.sum() / v.sum()
+        extra = np.count_nonzero((~v) & (curve > 0)) / max(1, v.sum())
+        cents = np.median(np.abs(1200*np.log2(curve[both]/b[both])))
+        return float(cents + 200*(1-coverage) + 100*extra), float(coverage)
+    base, base_cov = quality(a)
+    best = (base, 0)
+    energy = float(np.sum(candidate.astype(np.float64)**2))
+    if energy <= 1e-10:
+        return None, 0
+    for shift in range(-12, 13):
+        if not shift:
+            continue
+        samples = round(shift * rate / 100)
+        if abs(samples) >= len(candidate):
+            continue
+        removed = candidate[-samples:] if samples > 0 else candidate[: -samples]
+        if float(np.sum(removed.astype(np.float64)**2)) > .005 * energy:
+            continue
+        curve = np.zeros_like(a)
+        if shift > 0:
+            curve[shift:] = a[:-shift]
+        else:
+            curve[:shift] = a[-shift:]
+        cost, cov = quality(curve)
+        if cov >= base_cov - .01 and cost + 8 < base and cost < best[0]:
+            best = (cost, shift)
+    if not best[1]:
+        return None, 0
+    samples = round(best[1] * rate / 100)
+    result = np.zeros_like(candidate)
+    if samples > 0:
+        result[samples:] = candidate[:-samples]
+    else:
+        result[:samples] = candidate[-samples:]
+    # Smooth only the new seam, not the vocal body.
+    fade = min(round(.004 * rate), len(candidate)-abs(samples))
+    if fade > 0:
+        if samples > 0:
+            result[samples:samples+fade] *= np.linspace(0, 1, fade)[:, None]
+        else:
+            stop = len(candidate)+samples
+            result[stop-fade:stop] *= np.linspace(1, 0, fade)[:, None]
+    return result, best[1]*10
