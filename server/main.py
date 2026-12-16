@@ -305,6 +305,7 @@ def score_vocals(candidate, work_dir, wanted, original_text, language, *, recogn
     else:
         heard_text = sung_transcript(recognizer, str(candidate_path), language,
                                     None if cached_original_rules and language != 'ko' else wanted)
+    (work_dir / 'candidate.txt').write_text(heard_text, encoding='utf-8')
     return edit_match_score(heard_text, wanted, original_text)
 
 def checked_vocals(output, work_dir, original, wanted, original_text, language, offset=0):
@@ -764,7 +765,7 @@ def experimental_line(d, index, old, backing, original_mix, original_text, wante
         if engine == 'soulx' and guide is None:
             report.append({'engine': engine, 'error': 'No rendered singing guide for this segment'})
             continue
-        for seed in (42, 73):
+        for seed in ((42, 73, 109, 151) if engine == 'vevo2' else (42, 73)):
             work = root / f'{engine}-{seed}'
             work.mkdir(exist_ok=True)
             result = {'engine': engine, 'seed': seed}
@@ -802,17 +803,56 @@ def experimental_line(d, index, old, backing, original_mix, original_text, wante
                     continue
                 if reference_curve is None:
                     reference_curve = experimental.pitch_curve(old, SR)
-                coverage, cents = experimental.pitch_quality(candidate, old, SR, reference_curve=reference_curve)
-                result['voiced_coverage'] = coverage
-                result['median_pitch_error_cents'] = cents if np.isfinite(cents) else None
-                if coverage < .75 or cents > 100:
-                    result['error'] = 'Pitch or voiced coverage mismatch'
-                    continue
+                sf.write(work / 'candidate.wav', candidate, SR, subtype='FLOAT')
+                shifted, shift_ms = experimental.align_small_offset(candidate, old, SR, reference_curve)
+                variants = [('original', candidate, 0)]
+                if shifted is not None:
+                    variants.insert(0, ('timing-adjusted', shifted, shift_ms))
+                result['variants'] = []
                 if (experimental.reuse_enabled() and 'recognizer' not in cache and
                         not experimental.memory_low(2048)):
                     try:
                         cache['recognizer'] = load_transcriber(DEVICE)
                     except Exception as exc:
+                        print(f'ASR cache unavailable: {exc}', file=sys.stderr, flush=True)
+                recognizer = cache.get('recognizer')
+                accepted = False
+                for label, version, offset in variants:
+                    vw = work / label
+                    vw.mkdir(exist_ok=True)
+                    detail = {'variant': label, 'timing_shift_ms': offset}
+                    result['variants'].append(detail)
+                    coverage, cents = experimental.pitch_quality(version, old, SR, reference_curve=reference_curve)
+                    detail['voiced_coverage'] = coverage
+                    detail['median_pitch_error_cents'] = cents if np.isfinite(cents) else None
+                    if coverage < .75 or cents > 100:
+                        detail['error'] = 'Pitch or voiced coverage mismatch'
+                        continue
+                    lyric_score = score_vocals(version, vw, wanted, original_text, language,
+                                               recognizer=recognizer, cached_original_rules=True)
+                    detail['lyric_score'] = float(lyric_score)
+                    detail['recognized_lyrics'] = (vw / 'candidate.txt').read_text(encoding='utf-8')
+                    if label == 'original':
+                        (work / 'candidate.txt').write_text(detail['recognized_lyrics'], encoding='utf-8')
+                    if lyric_score != 1.0:
+                        detail['error'] = 'Changed lyrics not verified'
+                        continue
+                    mixed = mix_for_export(original_mix, version, backing, song_peak)
+                    if not exported_line_matches(mixed, wav_gain(song_peak), vw, wanted, language,
+                                                 recognizer=recognizer,
+                                                 accompaniment=korean_accompaniment(original_mix, backing, language)):
+                        detail['error'] = 'Lyrics not verified in final mix'
+                        continue
+                    result.update(detail)
+                    result['validation_seconds'] = round(time.monotonic() - started, 3)
+                    result['accepted'] = True
+                    ranked.append((cents, -coverage, engine, seed, version))
+                    accepted = True
+                    break
+                if accepted:
+                    break
+                result['error'] = 'No variant passed original quality thresholds'
+            except Exception as exc:
                         print(f'ASR cache unavailable: {exc}', file=sys.stderr, flush=True)
                 recognizer = cache.get('recognizer')
                 lyric_score = score_vocals(candidate, work, wanted, original_text, language,
